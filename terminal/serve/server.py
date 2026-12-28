@@ -9982,6 +9982,9 @@ def make_handler(svc: Service):
             if path == "/config":
                 self._config_post()
                 return
+            if path == "/pdf-pages":
+                self._pdf_pages()
+                return
             if path in ("/unload", "/load") and not self._control_body():
                 return
             # JSON from Strata's own page only, as /settings: else a plain form POST from any site unloads the model
@@ -10105,6 +10108,16 @@ def make_handler(svc: Service):
                 elif path == "/completion":
                     self._hy4_flash_completion(req)
                 elif path == "/v1/chat/completions":
+                    _spf = os.environ.get("STRATA_SYSTEM_PROMPT_FILE", "").strip()
+                    if _spf and isinstance(req, dict) and isinstance(req.get("messages"), list):
+                        _msgs = req["messages"]
+                        if not any(isinstance(m, dict) and m.get("role") == "system" for m in _msgs):
+                            try:
+                                _sp = Path(_spf).read_text(encoding="utf-8").strip()
+                                if _sp:
+                                    req = {**req, "messages": [{"role": "system", "content": _sp}, *_msgs]}
+                            except OSError:
+                                pass
                     self._openai(req)
                 elif path == "/v1/completions":
                     self._completions(req)
@@ -10308,6 +10321,103 @@ def make_handler(svc: Service):
                 self._json(500, {"error": {"type": "server_error", "message": f"the run config cannot be read: {e}"}})
                 return
             self._json(200, runconfig.view(cfg, svc.config_path))
+
+        def _pdf_pages(self):
+            """Render an uploaded PDF (base64/data URL) into JPEG page images via pdftoppm."""
+            if not self._own_page("PDFs can be rendered to images"):
+                return
+            pdftoppm = shutil.which("pdftoppm")
+            if not pdftoppm:
+                self._json(500, {"error": {"type": "server_error", "message": "pdftoppm is not installed on the server"}})
+                return
+            try:
+                req = json.loads(self._body() or b"{}")
+                if not isinstance(req, dict):
+                    raise ValueError("send a JSON object")
+            except Exception as e:
+                self._json(400, {"error": {"type": "invalid_request_error", "message": f"invalid JSON: {e}"}})
+                return
+
+            raw_name = str(req.get("name") or "document.pdf")
+            stem = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(raw_name).stem).strip("._") or "document"
+            raw_data = req.get("data")
+            if not isinstance(raw_data, str) or not raw_data.strip():
+                self._json(400, {"error": {"type": "invalid_request_error", "message": "missing PDF data"}})
+                return
+            b64 = raw_data.split(",", 1)[1] if raw_data.startswith("data:") and "," in raw_data else raw_data
+            try:
+                pdf_bytes = base64.b64decode(b64, validate=False)
+            except Exception as e:
+                self._json(400, {"error": {"type": "invalid_request_error", "message": f"invalid base64 PDF data: {e}"}})
+                return
+            if len(pdf_bytes) > 32 * 1024 * 1024:
+                self._json(413, {"error": {"type": "invalid_request_error", "message": "PDF exceeds 32 MB limit"}})
+                return
+            if not pdf_bytes.startswith(b"%PDF-"):
+                self._json(400, {"error": {"type": "invalid_request_error", "message": "file is not a valid PDF"}})
+                return
+
+            try:
+                default_dpi = int(os.environ.get("STRATA_PDF_DPI", "150"))
+            except ValueError:
+                default_dpi = 150
+            try:
+                default_max = int(os.environ.get("STRATA_PDF_MAX_PAGES", "20"))
+            except ValueError:
+                default_max = 20
+            dpi = max(72, min(int(req.get("dpi") or default_dpi), 250))
+            max_pages = max(1, min(int(req.get("max_pages") or default_max), 40))
+
+            with tempfile.TemporaryDirectory(prefix="strata_pdf_") as tmp:
+                pdf_path = Path(tmp) / "input.pdf"
+                pdf_path.write_bytes(pdf_bytes)
+
+                total_pages = None
+                pdfinfo = shutil.which("pdfinfo")
+                if pdfinfo:
+                    info = subprocess.run([pdfinfo, str(pdf_path)], capture_output=True, text=True, timeout=15)
+                    if info.returncode == 0:
+                        m = re.search(r"^Pages:\s*(\d+)\s*$", info.stdout, re.MULTILINE)
+                        if m:
+                            total_pages = int(m.group(1))
+
+                prefix = Path(tmp) / "page"
+                proc = subprocess.run(
+                    [pdftoppm, "-jpeg", "-jpegopt", "quality=88", "-r", str(dpi), "-l", str(max_pages), str(pdf_path), str(prefix)],
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                )
+                if proc.returncode != 0:
+                    msg = (proc.stderr or proc.stdout or "pdftoppm failed").strip().splitlines()[-1]
+                    self._json(400, {"error": {"type": "invalid_request_error", "message": f"failed to render PDF: {msg}"}})
+                    return
+
+                img_files = sorted(
+                    Path(tmp).glob("page-*.jpg"),
+                    key=lambda p: int(re.search(r"(\d+)$", p.stem).group(1)),
+                )
+                if not img_files:
+                    self._json(400, {"error": {"type": "invalid_request_error", "message": "no pages rendered from PDF"}})
+                    return
+
+                pages = []
+                for idx, img_path in enumerate(img_files, 1):
+                    img_bytes = img_path.read_bytes()
+                    pages.append({
+                        "name": f"{stem}_p{idx}.jpg",
+                        "size": len(img_bytes),
+                        "url": "data:image/jpeg;base64," + base64.b64encode(img_bytes).decode("ascii"),
+                    })
+
+            if total_pages is None:
+                total_pages = len(pages)
+            self._json(200, {
+                "name": raw_name,
+                "pages": pages,
+                "total_pages": total_pages,
+                "truncated": total_pages > len(pages),
+            })
 
         def _config_post(self):
             """#564: change a few documented keys of the run config - JSON from Strata's own page only, as

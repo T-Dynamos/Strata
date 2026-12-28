@@ -254,9 +254,9 @@ function syncThinkingUI() {
 }
 // the texts that depend on what this server offers: the empty chat's line and the attach button's hint
 function renderEmptyChat() {
-  $("attach-btn").title = health.images ? tr("composer.attachPictures", "Attach a text file or a picture (or drop it here)")
-                                        : tr("composer.attach", "Attach a text file (or drop it here). Pictures are not available with this model.");
-  $("drop-types").textContent = health.images ? tr("file.types", "Pictures up to 20 MB · Text files up to 512 KB") : tr("file.textTypes", "Text files up to 512 KB");
+  $("attach-btn").title = health.images ? tr("composer.attachPictures", "Attach a text file, picture, or PDF (or drop it here)")
+                                        : tr("composer.attach", "Attach a text file (or drop it here). Pictures and PDFs are not available with this model.");
+  $("drop-types").textContent = health.images ? tr("file.types", "Pictures up to 20 MB · PDFs up to 25 MB · Text files up to 512 KB") : tr("file.textTypes", "Text files up to 512 KB");
   $("chat-empty-sub").textContent = health.model && health.model !== "strata" ? tr("chat.emptyModel", "{model}", {model: health.model}) : "";
 }
 // Short metadata reads have a deadline. Generation and model loads can take much longer.
@@ -1269,11 +1269,12 @@ function inline(s, row = false) {
   const slots = [];
   const keep = html => "\0" + (slots.push(html) - 1) + "\0";
   s = s.replace(/\0/g, "\uFFFD").replace(
-    /\\([`*_~|\\])|``((?:[^`]|`(?!`))+)``|`([^`]+)`|\[([^[\]]+)\]\((https?:\/\/(?:[^\s"'<>`\\()]|\([^\s"'<>`\\()]*\))+)\)/g,
-    (raw, escaped, wide, code, label, url) => {
+    /\\([`*_~|\\])|``((?:[^`]|`(?!`))+)``|`([^`]+)`|(!)?\[([^[\]]*)\]\((https?:\/\/(?:[^\s"'<>`\\()]|\([^\s"'<>`\\()]*\))+)\)/g,
+    (raw, escaped, wide, code, bang, label, url) => {
       if (escaped) return keep(esc(escaped));
       if (!url) return keep('<code class="inline">' + esc(wide || code) + '</code>');
       if (url.includes("STRATAMATHPLACEHOLDER")) return raw;
+      if (bang) return keep('<a href="' + esc(url) + '" target="_blank" rel="noopener noreferrer"><img src="' + esc(url) + '" alt="' + esc(label) + '" loading="lazy" style="max-width:100%;border-radius:8px;margin:8px 0;display:block"></a>');
       return keep('<a href="' + esc(url) + '" target="_blank" rel="noopener noreferrer">' + inline(label) + '</a>');
     });
   const format = part => {
@@ -1642,7 +1643,7 @@ function updateAssistant(el, m, streaming) {
       bubble.append(error);
     }
     hydrateToolImages(bubble);
-    if (!streaming && settings.math) StrataMath.hydrate(bubble);
+    if (settings.math) StrataMath.hydrate(bubble);
   }
   bubble.classList.toggle("cursor", streaming && !!m.text);
   el.querySelector(".meta-text").textContent = m.meta || (streaming ? "" : m.stopped ? tr("chat.stopped", "Stopped") : "");
@@ -2213,6 +2214,10 @@ $("export-btn").onclick = () => {
 // pictures and text files: the attach button, dropping them on the chat, or pasting a picture (issue #30)
 const TEXT_EXT = /\.(txt|md|markdown|rst|tex|py|pyi|ipynb|js|mjs|cjs|ts|tsx|jsx|vue|svelte|json|jsonl|csv|tsv|log|ya?ml|toml|ini|cfg|conf|env|xml|html?|css|scss|less|c|cc|cpp|cxx|h|hh|hpp|cu|cuh|mq4|mq5|mqh|rs|go|java|kt|kts|swift|rb|php|pl|lua|r|jl|scala|sql|sh|bash|zsh|fish|ps1|psm1|bat|cmd|diff|patch|gradle|cmake|mk|dockerfile|gitignore|proto|graphql)$/i;
 const MAX_TEXT_FILE = 512 * 1024;
+const MAX_PDF_FILE = 25 * 1024 * 1024;
+function isPdfFile(f) {
+  return f.type === "application/pdf" || /\.pdf$/i.test(f.name);
+}
 function isTextFile(f) {
   return f.type.startsWith("text/") || /json|xml|javascript|yaml|toml|x-sh|x-python/.test(f.type) ||
          TEXT_EXT.test(f.name) || /(^|[\\/])(makefile|dockerfile|readme|license)$/i.test(f.name);
@@ -2264,6 +2269,46 @@ async function readAttachment(file, entry) {
   entry.url = data;
   if (thumb) entry.thumb = thumb;
 }
+async function convertPdfAttachment(file, entry, target) {
+  try {
+    const data = await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onerror = reader.onabort = reject;
+      reader.onload = () => resolve(reader.result);
+      reader.readAsDataURL(file);
+    });
+    const res = await fetch("/pdf-pages", {
+      method: "POST",
+      headers: headers(true),
+      body: JSON.stringify({name: entry.name, data}),
+    });
+    const payload = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(payload?.error?.message || `HTTP ${res.status}`);
+    const pageEntries = [];
+    for (const p of payload.pages || []) {
+      const thumb = await StrataHistory.makeThumb(p.url, {
+        makeImage: () => new Image(),
+        makeCanvas: () => document.createElement("canvas"),
+      }).catch(() => null);
+      const pe = {kind: "image", name: p.name, size: p.size, url: p.url};
+      if (thumb) pe.thumb = thumb;
+      pageEntries.push(pe);
+    }
+    const idx = target.indexOf(entry);
+    if (idx < 0) return;
+    target.splice(idx, 1, ...pageEntries);
+    if (payload.truncated) {
+      toast("warn", tr("file.pdfTruncated", "PDF partially attached"),
+            `${entry.name}: attached first ${pageEntries.length} of ${payload.total_pages} pages.`);
+    }
+  } catch (err) {
+    const idx = target.indexOf(entry);
+    if (idx >= 0) target.splice(idx, 1);
+    toast("warn", tr("file.pdfFailed", "Couldn't convert PDF"), `${entry.name}: ${err?.message || err}`);
+  } finally {
+    if (target === attachments) renderAttachments();
+  }
+}
 function addFiles(files) {
   if (chatsLoading || panel) return;
   if (imageMode) return toast("warn", tr("image.files", "Switch back to a message to attach files."));
@@ -2273,7 +2318,11 @@ function addFiles(files) {
     const ext = /\.(png|jpe?g|gif|webp|bmp|avif|heic|tiff?)$/i.exec(f.name)?.[1].toLowerCase();
     const inferred = (!f.type || f.type === "application/octet-stream") && ext;
     const picture = f.type.startsWith("image/") || !!inferred;
-    if (picture) {
+    const pdf = isPdfFile(f);
+    if (pdf) {
+      if (!health.images) { toast("warn", tr("file.picturesOff", "Pictures are off"), tr("file.picturesOffText", "This model can't read pictures or PDFs. You can still attach text files.")); continue; }
+      if (f.size > MAX_PDF_FILE) { toast("warn", tr("file.pdfBig", "PDF too large"), tr("file.pdfBigText", "{name} is over 25 MB.", {name: f.name})); continue; }
+    } else if (picture) {
       if (!health.images) { toast("warn", tr("file.picturesOff", "Pictures are off"), tr("file.picturesOffText", "This model can't read pictures. You can still attach text files.")); continue; }
       if (f.size > 20e6) { toast("warn", tr("file.pictureBig", "Picture too large"), tr("file.pictureBigText", "{name} is over 20 MB.", {name: f.name})); continue; }
     } else {
@@ -2283,6 +2332,12 @@ function addFiles(files) {
     }
     const name = f.name || tr("file.pasted", "pasted image");
     if (!f.size) { toast("warn", tr("file.failed", "Couldn't read {name}", {name})); continue; }
+    if (pdf) {
+      const entry = {kind:"pdf", name, size:f.size, reading:true};
+      attachments.push(entry);
+      convertPdfAttachment(f, entry, attachments);
+      continue;
+    }
     const entry = {kind:picture ? "image" : "file", name, size:f.size, reading:true};
     attachments.push(entry);
     const type = ext === "jpg" ? "jpeg" : ext === "tif" ? "tiff" : ext;
@@ -2383,7 +2438,7 @@ function renderAttachments() {
       c.classList.toggle("is-reading", !ready);
       const lead = c.firstElementChild, caption = c.children[1];
       if (ready && a.url) lead.replaceChildren(pictureButton(a, true));
-      else lead.innerHTML = icon(a.kind === "file" ? "attach" : "image");
+      else lead.innerHTML = icon(a.kind === "file" || a.kind === "pdf" ? "attach" : "image");
       caption.title = a.name;
       caption.replaceChildren(node("span", "chip-name", a.name),
         node("small", "muted", ready ? fileSize(a.size) : tr("file.reading", "Reading…")));
