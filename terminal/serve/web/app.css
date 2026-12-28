@@ -21,6 +21,19 @@ main { flex: 1; min-height: 0; display: flex; }
 .card-title { font-weight: var(--st-fw-bold); font-size: var(--st-fs-base); color: var(--st-ink); }
 .st-header { position: relative; z-index: 2; flex: none; }
 .st-header--clip #pill-text { display: none; }
+.header-restore { display: none; position: fixed; top: max(6px, env(safe-area-inset-top)); right: max(10px, env(safe-area-inset-right)); z-index: 30;
+  background: var(--st-surface); border: 1px solid var(--st-line); box-shadow: var(--st-sh-pop); opacity: 0.72; transition: opacity var(--st-dur) var(--st-ease); }
+.header-restore:hover, .header-restore:focus-visible { opacity: 1; }
+html[data-header="hidden"] .st-header { display: none; }
+html[data-header="hidden"] .header-restore { display: inline-flex; }
+.chat-live-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-height: 24px; padding: 3px 10px 5px;
+  font-family: var(--st-mono, ui-monospace, SFMono-Regular, Menlo, monospace); font-size: 11.5px; color: var(--st-ink-muted);
+  font-variant-numeric: tabular-nums; }
+.chat-live-bar[hidden] { display: none; }
+.chat-live-bar__dot { width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--st-ink-muted); opacity: 0.65; }
+.chat-live-bar[data-state="reading"] .chat-live-bar__dot { background: var(--st-info, #3b82f6); opacity: 1; }
+.chat-live-bar[data-state="generating"] .chat-live-bar__dot { background: var(--st-accent, #10b981); opacity: 1; }
+.chat-live-bar[data-state="queued"] .chat-live-bar__dot { background: var(--st-warn, #f59e0b); opacity: 1; }
 
 /* Shared structure, focus and status. Values keep changing, only state transitions are announced. */
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; white-space: nowrap; clip-path: inset(50%); }
@@ -65,6 +78,7 @@ h2.card-title .st-icon { width: 18px; height: 18px; color: var(--st-ink-muted); 
 .st-msg--assistant .st-bubble.cursor:has(> p:last-child)::after { display: none; }
 
 .st-msg .think { align-self: flex-start; width: auto; max-width: 100%; background: none; border: 0; }
+.st-bubble .think--inline { margin: 8px 0; }
 .st-msg .think > summary { padding: 6px 0; gap: 7px; }
 .st-msg .think > summary .st-chev { margin: 0; }
 .st-msg .think > summary:hover { color: var(--st-ink); }

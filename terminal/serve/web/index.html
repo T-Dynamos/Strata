@@ -16,6 +16,11 @@
     try { choice = localStorage.getItem("strata.theme"); } catch {}
     document.documentElement.dataset.theme = choice === "light" || choice === "dark" ? choice :
       matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+    try {
+      if (localStorage.getItem("strata.header") === "hidden") {
+        document.documentElement.dataset.header = "hidden";
+      }
+    } catch {}
   }
 </script>
 </head>
@@ -36,8 +41,14 @@
   <span class="st-header__spacer"></span>
   <span class="st-pill" id="pill" data-state="connecting">
     <span class="st-pill__dot"></span><span id="pill-text" data-i18n="pill.connecting">Connecting&hellip;</span></span>
+  <button type="button" class="st-btn st-btn--icon" id="header-toggle" title="Hide top bar (Alt+H)" aria-label="Hide top bar" aria-expanded="true">
+    <svg class="st-icon st-icon--sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 15l-6-6-6 6"/></svg>
+  </button>
   <span class="sr-only" role="status" id="status-summary"></span>
 </header>
+<button type="button" class="st-btn st-btn--icon header-restore" id="header-show" title="Show top bar (Alt+H)" aria-label="Show top bar" aria-expanded="false">
+  <svg class="st-icon st-icon--sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+</button>
 
 <main>
   <!-- ============================ Chat ============================ -->
@@ -92,6 +103,7 @@
         <button type="button" id="jump-latest" hidden class="st-btn st-btn--secondary" aria-label="Jump to latest" title="Jump to latest" data-i18n-title="chat.latest" data-i18n-label="chat.latest">
           <svg class="st-icon" aria-hidden="true"><use href="web/sprite.svg#i-arrow-up"/></svg>
         </button>
+        <div id="chat-live-bar" class="chat-live-bar" role="status" aria-live="off" hidden></div>
         <div id="composer-notices"></div>
         <form class="st-composer" id="composer">
           <div class="attachments" id="attachments" aria-live="polite" hidden></div>

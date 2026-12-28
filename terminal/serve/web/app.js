@@ -636,6 +636,51 @@ $("unload-btn").onclick = async () => {
   }
 };
 
+function renderChatLiveBar(live, last, totals, eng) {
+  const bar = $("chat-live-bar");
+  if (!bar) return;
+  const parts = [];
+  let state = "idle", pct = null;
+  if (metricsFailures || live.state === "unloaded" || modelOp === "unload") {
+    bar.hidden = true;
+    return;
+  }
+  if (modelOp === "load" || (pageBusy() && !live.state)) {
+    state = "reading";
+    parts.push("Loading…");
+  } else if (live.queued > 0 && live.state !== "reading" && live.state !== "generating") {
+    state = "queued";
+    parts.push(`${fmt(live.queued)} queued`);
+  } else if (live.state === "reading") {
+    state = "reading";
+    pct = percent(live.prompt_read, live.prompt_total);
+    parts.push(`pp${pct != null ? ` ${Math.round(pct)}%` : ""}`);
+    const {prefill} = monitorRates(live, totals, last);
+    if (prefill != null && prefill > 0) parts.push(`${fmt(prefill)} t/s`);
+  } else if (live.state === "generating") {
+    state = "generating";
+    pct = percent(live.generated, live.max_tokens);
+    parts.push(`${fmt(live.tok_s, 1)} t/s`);
+    const pRate = prefillOf(live) ?? (live.prefill_tok_s > 0 ? live.prefill_tok_s : null);
+    if (pRate != null) parts.push(`pp ${fmt(pRate)} t/s`);
+  } else if (last) {
+    state = "idle";
+    const dec = last.output_tokens > 0 && last.decode_tok_s != null ? last.decode_tok_s : null;
+    const pre = prefillOf(last);
+    if (dec != null) parts.push(`${fmt(dec, 1)} t/s`);
+    if (pre != null) parts.push(`pp ${fmt(pre)} t/s`);
+  }
+  const ctx = contextParts(live, eng || {}, last, state);
+  if (ctx.pct != null) parts.push(`ctx ${Math.max(0, 100 - ctx.pct)}% left`);
+  if (!parts.length) {
+    bar.hidden = true;
+    return;
+  }
+  bar.dataset.state = state;
+  bar.hidden = false;
+  bar.innerHTML = `<span class="chat-live-bar__dot"></span><span>${esc(parts.join(" · "))}</span>`;
+}
+
 function render(m) {
   const live = m.live || {}, hw = m.hardware || {}, st = m.hardware_static || {}, eng = m.engine || {}, h = m.history || {};
   const last = (m.requests || [])[0];
@@ -665,6 +710,7 @@ function render(m) {
     setPill("idle", tr("pill.idle", "Idle"));
   }
   modelButton(live);
+  renderChatLiveBar(live, last, m.totals, eng);
   if (tab === "monitor") renderMonitor(live, hw, st, eng, h, last, m.requests || [], m.totals, m.requests_kept);
   if (tab === "monitor") renderConvCache(m.conversation_cache);
   if (tab === "about") renderAbout(eng, hw, st);
@@ -1557,15 +1603,35 @@ function hydrateToolImages(root) {
 function answerMarkdown(text) {
   return settings.math ? StrataMath.markdown(text, markdown) : markdown(text);
 }
-function answerHtml(m) {
+function inlineThinkHtml(m, key, text, activeNow) {
+  const clean = text.trim();
+  if (!clean) return "";
+  const state = (m._thinkState = m._thinkState || {});
+  const touched = Object.prototype.hasOwnProperty.call(state, key);
+  const open = touched ? state[key] : (activeNow && settings.show);
+  const label = activeNow ? tr("think.now", "Thinking…") : tr("think.done", "Thoughts");
+  return `<details class="st-collapse think think--inline" data-rkey="${esc(key)}"${touched ? ' data-touched="1"' : ""}${open ? " open" : ""}>` +
+    `<summary>${icon("thinking", "st-icon st-icon--sm")}<span class="think-title">${esc(label)}</span>${icon("chevron", "st-icon st-icon--sm st-chev")}</summary>` +
+    `<div class="st-collapse__body thinking">${esc(clean)}</div></details>`;
+}
+function answerHtml(m, streaming = false) {
   if (!m.tools || !m.tools.length) return answerMarkdown(m.text || "");
-  let html = "", pos = 0;
+  let html = "", pos = 0, rpos = 0;
+  const r = m.reasoning || "";
   m.tools.forEach((t, k) => {
     const at = Math.min(Math.max(t.at || 0, pos), m.text.length);
+    const rat = Math.min(Math.max(t.rat || 0, rpos), r.length);
+    if (rat > rpos) html += inlineThinkHtml(m, `r${k}`, r.slice(rpos, rat), false);
+    rpos = rat;
     if (at > pos) html += answerMarkdown(m.text.slice(pos, at));
     pos = at;
     html += toolHtml(t, k) + toolImages(t);
   });
+  if (r.length > rpos) {
+    const tailText = m.text.slice(pos);
+    const activeNow = streaming && !tailText && !m.fromThinking;
+    html += inlineThinkHtml(m, `r${m.tools.length}`, r.slice(rpos), activeNow);
+  }
   return html + answerMarkdown(m.text.slice(pos));
 }
 // a tool event from the stream (the `strata_mcp` field of a chunk)
@@ -1610,8 +1676,11 @@ function paintAnswer(bubble, html) {
 }
 function updateAssistant(el, m, streaming) {
   if (m.imageTask) return;
-  const det = el.querySelector("details.think");
-  if (m.reasoning) {
+  const det = el.querySelector(":scope > details.think");
+  const hasTools = !!(m.tools && m.tools.length);
+  if (hasTools && det) {
+    det.hidden = true;
+  } else if (m.reasoning && det) {
     det.hidden = false;
     const thinkingNow = streaming && !m.text && !m.fromThinking;   // finishing a stopped reply thinks no further (#5508)
     el.querySelector(".think-title").textContent = thinkingNow ? tr("think.now", "Thinking…") :
@@ -1628,7 +1697,7 @@ function updateAssistant(el, m, streaming) {
     } else body.dataset.pending = "1";
   }
   const bubble = el.querySelector(".st-bubble");
-  if (!m.text && streaming && !m.tools?.length) {
+  if (!m.text && streaming && !hasTools) {
     if (m.reasoning) { if (bubble.firstChild) bubble.replaceChildren(); }
     else if (!bubble.firstChild) {
       const status = node("span", "reply-wait", tr("chat.waiting", "Preparing reply…"));
@@ -1636,7 +1705,7 @@ function updateAssistant(el, m, streaming) {
       bubble.append(status);
     }
   } else {
-    paintAnswer(bubble, answerHtml(m));
+    paintAnswer(bubble, answerHtml(m, streaming));
     if (m.error) {
       const error = node("div", "msg-error", m.error);
       error.setAttribute("role", "alert");
@@ -1742,9 +1811,14 @@ $("chat").addEventListener("toggle", (e) => {
   const d = e.target;
   if (d.tagName !== "DETAILS" || !d.classList.contains("think")) return;
   if (d._auto) { d._auto = false; return; }          // our own open/close, not the user's
+  const msg = messages[+d.closest(".st-msg").dataset.i];
+  if (d.classList.contains("think--inline") && d.dataset.rkey && msg) {
+    (msg._thinkState = msg._thinkState || {})[d.dataset.rkey] = d.open;
+    return;
+  }
   d.dataset.touched = "1";
   const body = d.querySelector(".thinking");
-  if (d.open && body.dataset.pending) { body.textContent = messages[+d.closest(".st-msg").dataset.i].reasoning; delete body.dataset.pending; }
+  if (d.open && body.dataset.pending && msg) { body.textContent = msg.reasoning; delete body.dataset.pending; }
 }, true);
 
 // Qwen4 puts completed reasoning inside the assistant turn. Omitting it makes the next
@@ -2146,12 +2220,17 @@ $("input").addEventListener("keydown", (e) => {
   if (composerIme(e)) return;
   if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); }
 });
+function viewportHeight() {
+  const vv = window.visualViewport;
+  // Ignore visualViewport shrinkage caused by pinch-zoom (scale > 1), while keeping mobile keyboard resizing.
+  return Math.round(vv && vv.scale <= 1.01 ? vv.height : innerHeight);
+}
 function autosize() {
   const t = $("input");
   syncSend();
   if (tab !== "chat") return;
   t.style.height = "auto";
-  t.style.height = `${Math.min(t.scrollHeight, Math.max(42, (window.visualViewport?.height || innerHeight) * 0.32))}px`;
+  t.style.height = `${Math.min(t.scrollHeight, Math.max(42, viewportHeight() * 0.32))}px`;
 }
 $("input").addEventListener("input", () => {
   if (requestedView === "images") requestedView = "chat";  // do not reinterpret typing when a slow capability check finishes
@@ -2159,14 +2238,15 @@ $("input").addEventListener("input", () => {
   autosize();
 });
 function resizePage() {
-  const height = Math.round(window.visualViewport?.height || innerHeight);
+  const height = viewportHeight();
   document.documentElement.style.setProperty("--viewport", `${height}px`);
   document.documentElement.classList.toggle("short", height < 510);
   document.documentElement.classList.toggle("compact", height < 400);
   autosize();
   scrollDown();
 }
-(window.visualViewport || window).addEventListener("resize", resizePage);
+if (window.visualViewport) window.visualViewport.addEventListener("resize", resizePage);
+window.addEventListener("resize", resizePage);
 resizePage();
 
 // one chat, as before: New chat clears it, with an Undo (with the saved-chats list on, its own New chat button does this job)
@@ -2956,4 +3036,21 @@ async function generateImage() {
     scrollDown();
   }
 }
+// Toggle top bar visibility (persisted in localStorage, also Alt+H).
+function setHeaderHidden(hidden) {
+  if (hidden) document.documentElement.dataset.header = "hidden";
+  else delete document.documentElement.dataset.header;
+  try { localStorage.setItem("strata.header", hidden ? "hidden" : "shown"); } catch {}
+  const hideBtn = $("header-toggle"), showBtn = $("header-show");
+  if (hideBtn) hideBtn.setAttribute("aria-expanded", hidden ? "false" : "true");
+  if (showBtn) showBtn.setAttribute("aria-expanded", hidden ? "false" : "true");
+}
+if ($("header-toggle")) $("header-toggle").onclick = () => setHeaderHidden(true);
+if ($("header-show")) $("header-show").onclick = () => setHeaderHidden(false);
+document.addEventListener("keydown", (e) => {
+  if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.key.toLowerCase() === "h") {
+    e.preventDefault();
+    setHeaderHidden(document.documentElement.dataset.header !== "hidden");
+  }
+});
 start();
