@@ -1922,6 +1922,7 @@ function requestCut() {
   if (!busy || busy.cut) return;
   if ((busy.msg.tools || []).some((t) => t.state === "running")) { busy.cutAfterTool = true; return; }   // let the tool finish
   busy.cut = true;
+  if (busy?.jobId) stopChatJob(busy.jobId);
   busy.controller.abort();
 }
 function renderPending() {
@@ -1995,6 +1996,219 @@ function syncSend() {
   $("send-btn").disabled = chatsLoading || (imageMode && !health.image_generation) || reading || !!panel || (!!busy && (busy.image || !parksWhileBusy())) ||
     (!$("input").value.trim() && !attachments.length);
 }
+const ACTIVE_JOB_KEY = "strata.activeJob";
+function saveActiveJob(jobId, msg) {
+  try {
+    const cid = (typeof chat !== "undefined" && chat && chat.id) || null;
+    sessionStorage.setItem(ACTIVE_JOB_KEY, JSON.stringify({jobId, chatId: cid, msgTime: msg?.time || null}));
+  } catch {}
+}
+function loadActiveJob() {
+  try {
+    const raw = sessionStorage.getItem(ACTIVE_JOB_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch { return null; }
+}
+function clearActiveJob(jobId) {
+  try {
+    if (!jobId) { sessionStorage.removeItem(ACTIVE_JOB_KEY); return; }
+    const cur = loadActiveJob();
+    if (!cur || cur.jobId === jobId) sessionStorage.removeItem(ACTIVE_JOB_KEY);
+  } catch {}
+}
+function stopChatJob(jobId) {
+  if (!jobId) return;
+  fetch(`chat-jobs/${encodeURIComponent(jobId)}/stop`, {method: "POST", headers: headers(true), body: "{}"}).catch(() => {});
+}
+function makeJobId() {
+  if (typeof crypto !== "undefined" && crypto.randomUUID) return crypto.randomUUID();
+  return `job_${Date.now()}_${Math.random().toString(36).slice(2, 12)}`;
+}
+
+async function consumeChatJob(jobId, el, m, opts = {}) {
+  const controller = opts.controller || new AbortController();
+  const finishing = !!opts.finishing;
+  const cacheKey = opts.cacheKey || null;
+  const resuming = !!opts.resuming;
+  busy = {controller, msg: m, jobId, cut: false, cutAfterTool: false};
+  setBusy(true);
+  paintLive();
+  saveActiveJob(jobId, m);
+
+  let finishReason = null, streamDone = false;
+  let firstAt = null, thinkStart = null, usage = null, frame = 0;
+  let previousPaint = 0, checkpointAt = Date.now(), changed = false;
+  const paint = now => {
+    if (now - previousPaint < (m.text.length > 8192 ? 80 : 34)) { frame = requestAnimationFrame(paint); return; }
+    previousPaint = now;
+    frame = 0;
+    updateAssistant(el, m, true);
+    scrollDown();
+  };
+  const checkpoint = () => {
+    if (!changed || busy?.msg !== m) return;
+    saveChat({interrupted: true});
+    changed = false;
+    checkpointAt = Date.now();
+  };
+  const onHidden = () => { if (document.hidden) checkpoint(); };
+  window.addEventListener("pagehide", checkpoint);
+  document.addEventListener("visibilitychange", onHidden);
+  updateAssistant(el, m, true);
+
+  let jobFinishedCleanly = false;
+  try {
+    const r = await fetch(`chat-jobs/${encodeURIComponent(jobId)}/events?after=0`, {
+      method: "GET",
+      headers: headers(false),
+      signal: controller.signal,
+    });
+    if (!r.ok) {
+      if (r.status === 404 && resuming) {
+        clearActiveJob(jobId);
+        busy = null;
+        setBusy(false);
+        return false;
+      }
+      let msg = `HTTP ${r.status}`;
+      try {
+        const j = await r.json();
+        const detail = j?.error?.message ?? j?.error ?? j?.detail;
+        if (typeof detail === "string" && detail) msg = detail;
+      } catch {}
+      throw new Error(msg);
+    }
+    const reader = r.body.getReader(), dec = new TextDecoder();
+    let buf = "";
+    while (!streamDone) {
+      const {value, done} = await reader.read();
+      buf += done ? dec.decode() + "\n" : dec.decode(value, {stream: true});
+      let nl;
+      while ((nl = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line.startsWith("data:")) continue;
+        const data = line.slice(5).trim();
+        if (data === "[DONE]") { streamDone = true; break; }
+        let j;
+        try { j = JSON.parse(data); } catch { throw new Error(tr("chat.interrupted", "Interrupted")); }
+        if (j.error) throw new Error(j.error.message || tr("toast.engineError", "the engine reported an error"));
+        if (j.usage) usage = j.usage;
+        if (j.strata_mcp) {
+          onTool(m, j.strata_mcp);
+          if (busy.cutAfterTool && !busy.cut && !(m.tools || []).some((t) => t.state === "running")) {
+            busy.cut = true;
+            stopChatJob(jobId);
+            controller.abort();
+          }
+        }
+        const choice = j.choices && j.choices[0];
+        if (choice && choice.finish_reason) finishReason = choice.finish_reason;
+        const d = (choice && choice.delta) || {};
+        const lastTool = m.tools && m.tools.length ? m.tools[m.tools.length - 1] : null;
+        if (d.reasoning_content) {
+          if (!firstAt) firstAt = performance.now();
+          if (!thinkStart) thinkStart = performance.now();
+          if (lastTool && m.reasoning && lastTool.rat === m.reasoning.length) m.reasoning += "\n\n";
+          m.reasoning += d.reasoning_content;
+        }
+        if (d.content) {
+          if (!firstAt) firstAt = performance.now();
+          if (thinkStart && m.thinkSecs == null) m.thinkSecs = (performance.now() - thinkStart) / 1000;
+          if (lastTool && m.text && lastTool.at === m.text.length) m.text += "\n\n";
+          m.text += d.content;
+        }
+        changed = true;
+        if (Date.now() - checkpointAt >= 5000) checkpoint();
+        if (!frame) frame = requestAnimationFrame(paint);
+      }
+      if (done) break;
+    }
+    if (!streamDone || ["error", "cancel", "cancelled", "timeout", "disconnect"].includes(finishReason)) {
+      throw new Error(tr("chat.interrupted", "Interrupted"));
+    }
+    if (!m.text?.trim() && !m.reasoning?.trim() && !m.tools?.length) {
+      throw new Error(tr("chat.noAnswer", "The model returned an empty reply. Try sending your message again."));
+    }
+    jobFinishedCleanly = true;
+    reader.cancel().catch(() => {});
+  } catch (e) {
+    if (controller.signal.aborted) {
+      m.stopped = true;
+    } else {
+      controller.abort();
+      m.error = e.message || String(e);
+      if (firstAt || m.tools?.length) m.interrupted = m.stopped = true;
+      toast("error", tr("toast.requestFailed", "The request failed"), m.error, 6000);
+    }
+  } finally {
+    window.removeEventListener("pagehide", checkpoint);
+    document.removeEventListener("visibilitychange", onHidden);
+    clearActiveJob(jobId);
+  }
+  const cut = busy.cut;
+  if (cut) m.interrupted = true;
+  if (cacheKey && !finishing && streamDone && finishReason === "stop" && !m.stopped && !m.interrupted &&
+      !m.error && m.text && m.reasoning && !(m.tools || []).length) {
+    qwen4CacheReplies.set(m, {key: cacheKey, text: m.text, reasoning: m.reasoning});
+  }
+  if (thinkStart && m.thinkSecs == null) m.thinkSecs = (performance.now() - thinkStart) / 1000;
+  const n = usage ? usage.completion_tokens : null;
+  const ended = m.interrupted ? tr("chat.interruptedLower", "interrupted") : tr("chat.stoppedLower", "stopped");
+  if (n && firstAt) {
+    const secs = (performance.now() - firstAt) / 1000;
+    m.meta = tr("chat.tokens", {one: "{n} token", other: "{n} tokens"}, {n: fmt(n), count: n}) + (secs > 0.25 ? ` · ${fmt(n / secs, 1)} tok/s` : "") + (m.stopped ? ` · ${ended}` : "") +
+             (projectionLoaded() ? (settings.esp ? ` · ${tr("chat.projectionOn", "projection on")}` : ` · ${tr("chat.projectionOff", "projection off")}`) : "");
+  } else if (m.stopped) {
+    m.meta = m.interrupted ? tr("chat.interrupted", "Interrupted") : tr("chat.stopped", "Stopped");
+  }
+  for (const t of m.tools || []) if (t.state === "writing" || t.state === "running") { t.state = "skipped"; t.ms = null; }
+  const ran = (m.tools || []).filter((t) => t.state === "done" || t.state === "error").length;
+  if (ran) m.meta = `${m.meta ? `${m.meta} · ` : ""}${tr("chat.toolCalls", {one: "{n} tool call", other: "{n} tool calls"}, {n: ran})}`;
+  if (m.limit) m.meta = `${m.meta || ""} · ${tr("chat.toolLimit", "stopped at the limit of {n} tool rounds (mcp.max_rounds)", {n: m.limit})}`;
+  if (m.fromThinking) m.meta = `${m.meta ? `${m.meta} · ` : ""}${tr("chat.fromStoppedThinking", "answer from the stopped thinking")}`;
+  busy = null;
+  setBusy(false);
+  refreshAfterReply();
+  if (frame) cancelAnimationFrame(frame);
+  updateAssistant(el, m, false);
+  saveChat();
+  scrollDown();
+  if (!resuming) {
+    settlePending(cut, jobFinishedCleanly && (!finishReason || ["stop", "length"].includes(finishReason)) && !m.stopped && !m.error && !m.limit);
+  }
+  return true;
+}
+
+async function resumeActiveJob() {
+  const saved = loadActiveJob();
+  if (!saved || !saved.jobId || busy) return;
+  if (typeof listOn !== "undefined" && listOn && saved.chatId && (!chat || chat.id !== saved.chatId)) {
+    if (typeof openChat === "function") {
+      try { await openChat(saved.chatId); } catch {}
+    }
+  }
+  let m = messages.at(-1);
+  if (!m || m.role !== "assistant") {
+    if (!messages.length) { clearActiveJob(saved.jobId); return; }
+    m = {role: "assistant", text: "", reasoning: "", tools: [], time: saved.msgTime || Date.now()};
+    messages.push(m);
+  } else {
+    m.text = "";
+    m.reasoning = "";
+    m.tools = [];
+    m._thinkState = {};
+    delete m.stopped;
+    delete m.interrupted;
+    delete m.error;
+    delete m.meta;
+  }
+  renderChat();
+  const el = $("chat").querySelector(`.st-msg--assistant[data-i="${messages.length - 1}"]`);
+  if (!el) { clearActiveJob(saved.jobId); return; }
+  await consumeChatJob(saved.jobId, el, m, {resuming: true});
+}
+
 async function send(payload) {
   if (chatsLoading || busy?.image || (!payload && readingFiles())) return;
   if (!payload && imageMode) return generateImage();
@@ -2073,41 +2287,25 @@ async function generateReply(opts = {}) {
   if (settings.mcp !== false && mcpInfo.tools > 0) body.strata_mcp = true;   // this server may run MCP tools for it
 
   const cacheKey = qwen4CacheKey(health.family, body.model, body.reasoning_effort);
-  let finishReason = null, streamDone = false;
-  let firstAt = null, thinkStart = null, usage = null, frame = 0;
-  let previousPaint = 0, checkpointAt = Date.now(), changed = false;
-  const paint = now => {
-    if (now - previousPaint < (m.text.length > 8192 ? 80 : 34)) { frame = requestAnimationFrame(paint); return; }
-    previousPaint = now;
-    frame = 0;
-    updateAssistant(el, m, true);
-    scrollDown();
-  };
-  const checkpoint = () => {
-    if (!changed || busy?.msg !== m) return;
-    saveChat({interrupted: true});
-    changed = false;
-    checkpointAt = Date.now();
-  };
-  const onHidden = () => { if (document.hidden) checkpoint(); };
-  window.addEventListener("pagehide", checkpoint);
-  document.addEventListener("visibilitychange", onHidden);
-  updateAssistant(el, m, true);
+  const jobId = makeJobId();
   try {
-    const r = await fetch("v1/chat/completions", {method: "POST", headers: headers(true), body: JSON.stringify(body),
-                                                   signal: controller.signal});
-    if (!r.ok) {
-      let msg = `HTTP ${r.status}`;
+    const startRes = await fetch("chat-jobs", {
+      method: "POST",
+      headers: headers(true),
+      body: JSON.stringify({id: jobId, body}),
+      signal: controller.signal,
+    });
+    if (!startRes.ok) {
+      let msg = `HTTP ${startRes.status}`;
       try {
-        const body = await r.json();
-        const detail = body?.error?.message ?? body?.error ?? body?.detail;
+        const j = await startRes.json();
+        const detail = j?.error?.message ?? j?.error ?? j?.detail;
         if (typeof detail === "string" && detail) msg = detail;
-      } catch (e) { /* A proxy can return a plain 413 without JSON. */ }
+      } catch {}
       const user = opts.user;
-      const tooLarge = r.status === 413 && (user?.images.length || user?.files.length);
-      const badPicture = user?.images.length && [400, 415, 422].includes(r.status) && /image|picture|vision/i.test(msg);
+      const tooLarge = startRes.status === 413 && (user?.images.length || user?.files.length);
+      const badPicture = user?.images.length && [400, 415, 422].includes(startRes.status) && /image|picture|vision/i.test(msg);
       if ((tooLarge || badPicture) && messages.at(-2) === user) {
-        // An attachment rejected by the server would block every subsequent request if left in history.
         messages.splice(-2);
         busy = null;
         setBusy(false);
@@ -2117,104 +2315,32 @@ async function generateReply(opts = {}) {
         paintLive();
         saveChat();
         toast("error", tr("toast.requestFailed", "The request failed"),
-              r.status === 413 ? tr("file.payload", "This request is too large. Remove a file or try a smaller picture.") :
+              startRes.status === 413 ? tr("file.payload", "This request is too large. Remove a file or try a smaller picture.") :
               tr("toast.pictureDraft", "Remove the unreadable picture from the message box, then send again."), 6000);
         return;
       }
-      if (r.status === 401) msg = tr("toast.keyNeeded", "This server needs an API key: add it under About > Settings.") + " " + keyFrom();
+      if (startRes.status === 401) msg = tr("toast.keyNeeded", "This server needs an API key: add it under About > Settings.") + " " + keyFrom();
       throw new Error(msg);
     }
-    const reader = r.body.getReader(), dec = new TextDecoder();
-    let buf = "";
-    while (!streamDone) {
-      const {value, done} = await reader.read();
-      buf += done ? dec.decode() + "\n" : dec.decode(value, {stream: true});
-      let nl;
-      while ((nl = buf.indexOf("\n")) >= 0) {
-        const line = buf.slice(0, nl).trim();
-        buf = buf.slice(nl + 1);
-        if (!line.startsWith("data:")) continue;              // ": keep-alive" comments while a long prompt is read
-        const data = line.slice(5).trim();
-        if (data === "[DONE]") { streamDone = true; break; }
-        let j;
-        try { j = JSON.parse(data); } catch { throw new Error(tr("chat.interrupted", "Interrupted")); }
-        if (j.error) throw new Error(j.error.message || tr("toast.engineError", "the engine reported an error"));
-        if (j.usage) usage = j.usage;
-        if (j.strata_mcp) {
-          onTool(m, j.strata_mcp);
-          // an interjection waited for a running tool: it has its result now, so the answer can stop
-          if (busy.cutAfterTool && !busy.cut && !(m.tools || []).some((t) => t.state === "running")) { busy.cut = true; controller.abort(); }
-        }
-        const choice = j.choices && j.choices[0];
-        if (choice && choice.finish_reason) finishReason = choice.finish_reason;
-        const d = (choice && choice.delta) || {};
-        const lastTool = m.tools && m.tools.length ? m.tools[m.tools.length - 1] : null;   // a new round after a tool
-        if (d.reasoning_content) {
-          if (!firstAt) firstAt = performance.now();
-          if (!thinkStart) thinkStart = performance.now();
-          if (lastTool && m.reasoning && lastTool.rat === m.reasoning.length) m.reasoning += "\n\n";
-          m.reasoning += d.reasoning_content;
-        }
-        if (d.content) {
-          if (!firstAt) firstAt = performance.now();
-          if (thinkStart && m.thinkSecs == null) m.thinkSecs = (performance.now() - thinkStart) / 1000;
-          if (lastTool && m.text && lastTool.at === m.text.length) m.text += "\n\n";
-          m.text += d.content;
-        }
-        changed = true;
-        if (Date.now() - checkpointAt >= 5000) checkpoint();
-        if (!frame) frame = requestAnimationFrame(paint);
-      }
-      if (done) break;
-    }
-    if (!streamDone || ["error", "cancel", "cancelled", "timeout", "disconnect"].includes(finishReason)) throw new Error(tr("chat.interrupted", "Interrupted"));
-    if (!m.text?.trim() && !m.reasoning?.trim() && !m.tools?.length) throw new Error(tr("chat.noAnswer", "The model returned an empty reply. Try sending your message again."));
-    reader.cancel().catch(() => {});
   } catch (e) {
     if (controller.signal.aborted) m.stopped = true;
     else {
-      controller.abort();
       m.error = e.message || String(e);
-      if (firstAt || m.tools?.length) m.interrupted = m.stopped = true;
       toast("error", tr("toast.requestFailed", "The request failed"), m.error, 6000);
     }
-  } finally {
-    window.removeEventListener("pagehide", checkpoint);
-    document.removeEventListener("visibilitychange", onHidden);
+    busy = null;
+    setBusy(false);
+    refreshAfterReply();
+    updateAssistant(el, m, false);
+    saveChat();
+    scrollDown();
+    return;
   }
-  const cut = busy.cut;                                      // an interjection ended it: kept as written, marked interrupted
-  if (cut) m.interrupted = true;
-  if (cacheKey && !finishing && streamDone && finishReason === "stop" && !m.stopped && !m.interrupted &&
-      !m.error && m.text && m.reasoning && !(m.tools || []).length) {
-    qwen4CacheReplies.set(m, {key: cacheKey, text: m.text, reasoning: m.reasoning});
-  }
-  if (thinkStart && m.thinkSecs == null) m.thinkSecs = (performance.now() - thinkStart) / 1000;
-  const n = usage ? usage.completion_tokens : null;
-  const ended = m.interrupted ? tr("chat.interruptedLower", "interrupted") : tr("chat.stoppedLower", "stopped");
-  if (n && firstAt) {
-    const secs = (performance.now() - firstAt) / 1000;
-    m.meta = tr("chat.tokens", {one: "{n} token", other: "{n} tokens"}, {n: fmt(n), count: n}) + (secs > 0.25 ? ` · ${fmt(n / secs, 1)} tok/s` : "") + (m.stopped ? ` · ${ended}` : "") +
-             (projectionLoaded() ? (settings.esp ? ` · ${tr("chat.projectionOn", "projection on")}` : ` · ${tr("chat.projectionOff", "projection off")}`) : "");
-  } else if (m.stopped) {
-    m.meta = m.interrupted ? tr("chat.interrupted", "Interrupted") : tr("chat.stopped", "Stopped");
-  }
-  for (const t of m.tools || []) if (t.state === "writing" || t.state === "running") { t.state = "skipped"; t.ms = null; }
-  const ran = (m.tools || []).filter((t) => t.state === "done" || t.state === "error").length;
-  if (ran) m.meta = `${m.meta ? `${m.meta} · ` : ""}${tr("chat.toolCalls", {one: "{n} tool call", other: "{n} tool calls"}, {n: ran})}`;
-  if (m.limit) m.meta = `${m.meta || ""} · ${tr("chat.toolLimit", "stopped at the limit of {n} tool rounds (mcp.max_rounds)", {n: m.limit})}`;
-  if (m.fromThinking) m.meta = `${m.meta ? `${m.meta} · ` : ""}${tr("chat.fromStoppedThinking", "answer from the stopped thinking")}`;
-  busy = null;
-  setBusy(false);
-  refreshAfterReply();
-  if (frame) cancelAnimationFrame(frame);
-  updateAssistant(el, m, false);
-  saveChat();
-  scrollDown();
-  settlePending(cut, streamDone && (!finishReason || ["stop", "length"].includes(finishReason)) && !m.stopped && !m.error && !m.limit);
+  await consumeChatJob(jobId, el, m, {controller, finishing, cacheKey, resuming: false});
 }
 
 $("composer").onsubmit = (e) => { e.preventDefault(); send(); };
-$("stop-btn").onclick = () => { if (busy) { busy.cut = busy.cutAfterTool = false; busy.controller.abort(); } };
+$("stop-btn").onclick = () => { if (busy) { busy.cut = busy.cutAfterTool = false; stopChatJob(busy.jobId); busy.controller.abort(); } };
 const composerIme = StrataIme.watch($("input"));    // the Enter that commits an IME conversion does not send (#5071; Safari)
 $("input").addEventListener("keydown", (e) => {
   if (composerIme(e)) return;
@@ -2862,6 +2988,7 @@ async function start() {
   if (startQuestion && tab === "chat" && !matchMedia("(pointer: coarse)").matches) $("input").focus();
   poll();
   requestAnimationFrame(fitHeader);
+  resumeActiveJob();
 }
 // Image generation is an explicit, one-shot composer action, independent of vision uploads.
 function imageDraft() {

@@ -9192,6 +9192,10 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
 CHUNKED_BODY_MAX = 256 << 20                # #893: the most a Transfer-Encoding: chunked body may hold (read into memory)
 
 
+_CHAT_JOBS_LOCK = threading.Lock()
+_CHAT_JOBS: dict[str, dict] = {}
+
+
 def body_limit() -> int:
     """The most a request body may hold, in bytes (read into memory): 256 MiB, which is a million-token conversation
     with room to spare; STRATA_MAX_BODY_MIB changes it (0 or an unreadable value: the default).  A larger one is
@@ -9548,6 +9552,14 @@ def make_handler(svc: Service):
         def do_GET(self):
             path = self.path.split("?")[0].rstrip("/")
             if path.startswith("/v1/") and self._foreign_page(body=False):
+                return
+            if path.startswith("/chat-jobs/") and path.endswith("/events"):
+                if self._authorized():
+                    parts = path.split("/")
+                    if len(parts) == 4:
+                        self._chat_job_events(parts[2])
+                    else:
+                        self._json(404, {"error": {"message": "not found"}})
                 return
             if path.startswith("/tool-media/"):
                 if not self._authorized():
@@ -9985,6 +9997,16 @@ def make_handler(svc: Service):
             if path == "/pdf-pages":
                 self._pdf_pages()
                 return
+            if path == "/chat-jobs":
+                self._chat_job_start()
+                return
+            if path.startswith("/chat-jobs/") and path.endswith("/stop"):
+                parts = path.split("/")
+                if len(parts) == 4:
+                    self._chat_job_stop(parts[2])
+                else:
+                    self._json(404, {"error": {"message": "not found"}})
+                return
             if path in ("/unload", "/load") and not self._control_body():
                 return
             # JSON from Strata's own page only, as /settings: else a plain form POST from any site unloads the model
@@ -10321,6 +10343,197 @@ def make_handler(svc: Service):
                 self._json(500, {"error": {"type": "server_error", "message": f"the run config cannot be read: {e}"}})
                 return
             self._json(200, runconfig.view(cfg, svc.config_path))
+
+        def _chat_job_start(self):
+            """Start a detached /v1/chat/completions streaming job that survives browser reloads."""
+            import http.client
+
+            if not self._own_page("chat jobs can be started"):
+                return
+            try:
+                req = json.loads(self._body() or b"{}")
+                if not isinstance(req, dict):
+                    raise ValueError("send a JSON object")
+            except Exception as e:
+                self._json(400, {"error": {"type": "invalid_request_error", "message": f"invalid JSON: {e}"}})
+                return
+
+            job_id = str(req.get("id") or "").strip()
+            body = req.get("body")
+            if not re.match(r"^[A-Za-z0-9_-]{8,80}$", job_id):
+                self._json(400, {"error": {"type": "invalid_request_error", "message": "invalid job id"}})
+                return
+            if not isinstance(body, dict):
+                self._json(400, {"error": {"type": "invalid_request_error", "message": "body must be a JSON object"}})
+                return
+            body = dict(body)
+            body["stream"] = True
+
+            now = time.time()
+            job = {
+                "id": job_id,
+                "events": [],
+                "done": False,
+                "stop": False,
+                "conn": None,
+                "cond": threading.Condition(),
+                "created": now,
+                "finished_at": None,
+            }
+            with _CHAT_JOBS_LOCK:
+                stale = [
+                    k for k, v in _CHAT_JOBS.items()
+                    if v["done"] and v["finished_at"] is not None and now - v["finished_at"] > 600
+                ]
+                for k in stale:
+                    _CHAT_JOBS.pop(k, None)
+                if len(_CHAT_JOBS) >= 16:
+                    finished = sorted(
+                        (k for k, v in _CHAT_JOBS.items() if v["done"]),
+                        key=lambda k: _CHAT_JOBS[k]["finished_at"] or 0,
+                    )
+                    for k in finished[: max(1, len(_CHAT_JOBS) - 15)]:
+                        _CHAT_JOBS.pop(k, None)
+                _CHAT_JOBS[job_id] = job
+
+            auth_hdr = self.headers.get("Authorization", "")
+            port = self.server.server_address[1]
+            payload = json.dumps(body).encode("utf-8")
+
+            def _worker():
+                conn = None
+                try:
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=600)
+                    with job["cond"]:
+                        if job["stop"]:
+                            return
+                        job["conn"] = conn
+                    hdrs = {
+                        "Content-Type": "application/json",
+                        "Content-Length": str(len(payload)),
+                    }
+                    if auth_hdr:
+                        hdrs["Authorization"] = auth_hdr
+                    conn.request("POST", "/v1/chat/completions", body=payload, headers=hdrs)
+                    resp = conn.getresponse()
+                    if resp.status != 200:
+                        raw = resp.read().decode("utf-8", errors="replace")
+                        try:
+                            err_obj = json.loads(raw)
+                        except Exception:
+                            err_obj = {"error": {"message": raw or f"HTTP {resp.status}"}}
+                        if not isinstance(err_obj, dict) or "error" not in err_obj:
+                            err_obj = {"error": {"message": str(err_obj)}}
+                        with job["cond"]:
+                            job["events"].append("data: " + json.dumps(err_obj))
+                            job["cond"].notify_all()
+                        return
+                    while True:
+                        if job["stop"]:
+                            break
+                        raw_line = resp.fp.readline()
+                        if not raw_line:
+                            break
+                        line = raw_line.decode("utf-8", errors="replace").strip()
+                        if line.startswith("data:"):
+                            with job["cond"]:
+                                job["events"].append(line)
+                                job["cond"].notify_all()
+                            if line[5:].strip() == "[DONE]":
+                                break
+                except Exception as exc:
+                    if not job["stop"]:
+                        with job["cond"]:
+                            job["events"].append("data: " + json.dumps({"error": {"message": str(exc)}}))
+                            job["cond"].notify_all()
+                finally:
+                    with job["cond"]:
+                        job["conn"] = None
+                        job["done"] = True
+                        job["finished_at"] = time.time()
+                        job["cond"].notify_all()
+                    if conn is not None:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+
+            threading.Thread(target=_worker, daemon=True, name=f"chat-job-{job_id[:8]}").start()
+            self._json(200, {"id": job_id, "status": "started"})
+
+        def _chat_job_events(self, job_id: str):
+            """Replay buffered SSE events for a detached chat job and stream live updates."""
+            with _CHAT_JOBS_LOCK:
+                job = _CHAT_JOBS.get(job_id)
+            if job is None:
+                self._json(404, {"error": {"message": "job not found"}})
+                return
+            try:
+                after = int(parse_qs(urlsplit(self.path).query).get("after", ["0"])[0])
+            except ValueError:
+                after = 0
+            idx = max(0, after)
+
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.send_header("X-Accel-Buffering", "no")
+            self.end_headers()
+
+            try:
+                while True:
+                    with job["cond"]:
+                        if idx < len(job["events"]):
+                            batch = job["events"][idx:]
+                            idx += len(batch)
+                            done = job["done"] and idx >= len(job["events"])
+                        elif job["done"]:
+                            batch = []
+                            done = True
+                        else:
+                            job["cond"].wait(timeout=2.0)
+                            if idx < len(job["events"]):
+                                batch = job["events"][idx:]
+                                idx += len(batch)
+                                done = job["done"] and idx >= len(job["events"])
+                            else:
+                                batch = None
+                                done = job["done"]
+                    if batch is None:
+                        self.wfile.write(b": keep-alive\n\n")
+                        self.wfile.flush()
+                    else:
+                        for ev in batch:
+                            self.wfile.write((ev + "\n\n").encode("utf-8"))
+                        if batch:
+                            self.wfile.flush()
+                    if done:
+                        break
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                # Browser disconnected or reloaded; detached worker keeps running.
+                return
+
+        def _chat_job_stop(self, job_id: str):
+            """Explicitly cancel a detached chat job."""
+            if not self._own_page("chat jobs can be stopped"):
+                return
+            with _CHAT_JOBS_LOCK:
+                job = _CHAT_JOBS.get(job_id)
+            if job is None:
+                self._json(404, {"error": {"message": "job not found"}})
+                return
+            conn = None
+            with job["cond"]:
+                job["stop"] = True
+                conn = job["conn"]
+                job["cond"].notify_all()
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            self._json(200, {"id": job_id, "status": "stopping"})
 
         def _pdf_pages(self):
             """Render an uploaded PDF (base64/data URL) into JPEG page images via pdftoppm."""
