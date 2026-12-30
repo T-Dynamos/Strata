@@ -138,6 +138,7 @@
   // hydrate(container): draw the placeholders in a container. A formula drawn before is placed at once, so a streaming
   // answer that is rebuilt on every frame does not flicker back to source text.
   function hydrate(container) {
+    const generation = container._mathGeneration = (container._mathGeneration || 0) + 1;
     for (const slot of container.querySelectorAll("[data-math]")) {
       if (slot.dataset.mathReady === "1") continue;
       const source = decodeURIComponent(slot.dataset.math), display = slot.dataset.display === "1";
@@ -147,7 +148,7 @@
       slot.dataset.mathPending = "1";
       result(source, display).then((r) => {
         delete slot.dataset.mathPending;
-        if (!slot.isConnected || !container.contains(slot)) return;
+        if (generation !== container._mathGeneration || slot.isConnected === false || !container.contains(slot)) return;
         place(slot, r, root.tr);
       });
     }
