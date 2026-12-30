@@ -102,8 +102,11 @@
       try {
         const adapter = root.StrataMathAdapter;
         if (!adapter) return {ok: false, reason: "unavailable"};
-        initialization ||= Promise.race([adapter.initialize(), new Promise((_, reject) =>
-          setTimeout(() => reject(new Error("Math initialization timed out")), 10000))]);
+        if (!initialization) {
+          initialization = Promise.race([adapter.initialize(), new Promise((_, reject) =>
+            setTimeout(() => reject(new Error("Math initialization timed out")), 10000))]);
+          initialization.catch(() => { if (epoch === current) initialization = null; });
+        }
         await initialization;
         const signal = AbortSignal.timeout(15000);
         let onAbort;
@@ -120,24 +123,31 @@
     // but do not overlap conversions that mutate the engine's macro state.
     queue = task.then(() => work, () => work).then(() => undefined, () => undefined);
     cache.set(key, task);
-    task.then((r) => { if (cache.get(key) === task) done.set(key, r); });
+    task.then((r) => {
+      if (cache.get(key) !== task) return;
+      if (r.ok || r.reason !== "unavailable") done.set(key, r);
+      else cache.delete(key);
+    });
     return task;
   }
 
   function place(slot, r, tr) {
-    if (r.ok) slot.replaceChildren(r.element.cloneNode(true));
+    if (r.ok) { slot.dataset.mathReady = "1"; delete slot.dataset.mathError; slot.replaceChildren(r.element.cloneNode(true)); }
     else { slot.dataset.mathError = r.reason; slot.title = tr ? tr("math.source", "Math source ({reason})", {reason: r.reason}) : "Math source (" + r.reason + ")"; }
   }
   // hydrate(container): draw the placeholders in a container. A formula drawn before is placed at once, so a streaming
   // answer that is rebuilt on every frame does not flicker back to source text.
   function hydrate(container) {
-    const generation = container._mathGeneration = (container._mathGeneration || 0) + 1;
     for (const slot of container.querySelectorAll("[data-math]")) {
+      if (slot.dataset.mathReady === "1") continue;
       const source = decodeURIComponent(slot.dataset.math), display = slot.dataset.display === "1";
       const known = done.get(keyOf(source, display));
       if (known && known.ok) { place(slot, known, root.tr); continue; }
+      if (slot.dataset.mathPending === "1") continue;
+      slot.dataset.mathPending = "1";
       result(source, display).then((r) => {
-        if (generation !== container._mathGeneration || !container.contains(slot)) return;
+        delete slot.dataset.mathPending;
+        if (!slot.isConnected || !container.contains(slot)) return;
         place(slot, r, root.tr);
       });
     }
