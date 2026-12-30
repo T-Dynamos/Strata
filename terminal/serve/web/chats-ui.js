@@ -302,7 +302,31 @@ function storageWarning() {
   notice.firstChild.textContent = saveWarning;
   notice.title = title;
 }
-const chatStore = StrataChatStore.createChatStore({onProblem: warnStorage});
+async function syncRemoteChatChange(ev) {
+  if (!listOn || !ev || !ev.id) return;
+  if (ev.event === "deleted") {
+    const idx = chats.findIndex(c => c.id === ev.id);
+    if (idx >= 0) chats.splice(idx, 1);
+    renderSidebar();
+    return;
+  }
+  if (ev.event === "saved") {
+    let latest;
+    try { latest = await chatStore.current(ev.id); } catch { return; }
+    if (!latest || !latest.id) return;
+    const idx = chats.findIndex(c => c.id === ev.id);
+    if (idx >= 0) chats[idx] = latest;
+    else chats.push(latest);
+    renderSidebar();
+    if (chatId === ev.id && !busy && !panel) {
+      chat = latest;
+      setMessages(latest.messages || []);
+      renderChat();
+      scrollDown();
+    }
+  }
+}
+const chatStore = StrataChatStore.createChatStore({onProblem: warnStorage, onChange: syncRemoteChatChange});
 
 function didWrite(id) {
   if (id === migratingChat && chatStore.usable) {

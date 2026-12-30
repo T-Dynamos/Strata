@@ -2,10 +2,25 @@
 // old records. A shared tab may append, rename or delete while this tab is open, so check the marker inside each write.
 "use strict";
 (function (root) {
-  function createChatStore({indexedDB: idb, onProblem = () => {}} = {}) {
-    let db = null, opening, remote = false, remoteRows = null, remoteQueue = Promise.resolve();
+  function createChatStore({indexedDB: idb, onProblem = () => {}, onChange = () => {}} = {}) {
+    let db = null, opening, remote = false, remoteRows = null, remoteQueue = Promise.resolve(), events = null;
+    const clientId = Date.now().toString(36) + "-" + Math.random().toString(36).slice(2);
     const revisions = new Map();
     const useRemoteProbe = idb === undefined && typeof root.fetch === "function" && typeof root.location === "object";
+    function connectEvents() {
+      if (events || typeof root.EventSource !== "function") return;
+      try {
+        events = new root.EventSource("local-chats/events");
+        events.onmessage = (e) => {
+          let ev;
+          try { ev = JSON.parse(e.data); } catch { return; }
+          if (!ev || !ev.id || ev.clientId === clientId) return;
+          if (ev.event === "saved" && ev._rev) revisions.set(ev.id, ev._rev);
+          if (ev.event === "deleted") revisions.delete(ev.id);
+          try { onChange(ev); } catch {}
+        };
+      } catch {}
+    }
     function authHeaders(json = false) {
       const h = json ? {"Content-Type": "application/json"} : {};
       try { if (typeof root.headers === "function") return root.headers(json); } catch {}
@@ -46,7 +61,7 @@
     }
     function start() {
       if (!opening) opening = probeRemote().then((ok) => {
-        if (ok) { remote = true; return true; }
+        if (ok) { remote = true; connectEvents(); return true; }
         return open().then((d) => {
           db = d;
           if (!db) onProblem("memory");
@@ -95,8 +110,8 @@
           const rev = Date.now().toString(36) + "-" + Math.random().toString(36).slice(2);
           const url = chat ? "local-chats/save" : "local-chats/delete";
           const body = chat
-            ? {chat, restore, rev, ...(revisions.has(id) ? {expected_rev: revisions.get(id)} : {expected_rev: null})}
-            : {id};
+            ? {chat, restore, rev, clientId, ...(revisions.has(id) ? {expected_rev: revisions.get(id)} : {expected_rev: null})}
+            : {id, clientId};
           return root.fetch(url, {method: "POST", headers: authHeaders(true), body: JSON.stringify(body)})
             .then(async (r) => {
               if (r.status === 409) { onProblem("conflict", id); return false; }

@@ -2326,39 +2326,42 @@ async function consumeChatJob(jobId, el, m, opts = {}) {
     window.removeEventListener("pagehide", checkpoint);
     document.removeEventListener("visibilitychange", onHidden);
     clearActiveJob(jobId);
+    if (frame) cancelAnimationFrame(frame);
   }
-  const cut = busy.cut;
-  if (cut) m.interrupted = true;
-  if (cacheKey && !finishing && streamDone && finishReason === "stop" && !m.stopped && !m.interrupted &&
-      !m.error && m.text && m.reasoning && !(m.tools || []).length) {
-    qwen4CacheReplies.set(m, {key: cacheKey, text: m.text, reasoning: m.reasoning});
-  }
-  if (thinkStart && m.thinkSecs == null) m.thinkSecs = (performance.now() - thinkStart) / 1000;
-  const n = usage ? usage.completion_tokens : null;
-  const ended = m.interrupted ? tr("chat.interruptedLower", "interrupted") : tr("chat.stoppedLower", "stopped");
-  if (n && firstAt) {
-    const secs = (performance.now() - firstAt) / 1000;
-    m.meta = tr("chat.tokens", {one: "{n} token", other: "{n} tokens"}, {n: fmt(n), count: n}) + (secs > 0.25 ? ` · ${fmt(n / secs, 1)} tok/s` : "") + (m.stopped ? ` · ${ended}` : "") +
-             (projectionLoaded() ? (settings.esp ? ` · ${tr("chat.projectionOn", "projection on")}` : ` · ${tr("chat.projectionOff", "projection off")}`) : "");
-  } else if (m.stopped) {
-    m.meta = m.interrupted ? tr("chat.interrupted", "Interrupted") : tr("chat.stopped", "Stopped");
-  }
-  for (const t of m.tools || []) if (t.state === "writing" || t.state === "running") { t.state = "skipped"; t.ms = null; }
-  const ran = (m.tools || []).filter((t) => t.state === "done" || t.state === "error").length;
-  if (ran) m.meta = `${m.meta ? `${m.meta} · ` : ""}${tr("chat.toolCalls", {one: "{n} tool call", other: "{n} tool calls"}, {n: ran})}`;
-  if (m.limit) m.meta = `${m.meta || ""} · ${tr("chat.toolLimit", "stopped at the limit of {n} tool rounds (mcp.max_rounds)", {n: m.limit})}`;
-  if (m.fromThinking) m.meta = `${m.meta ? `${m.meta} · ` : ""}${tr("chat.fromStoppedThinking", "answer from the stopped thinking")}`;
   const turn = busy;
-  if (frame) cancelAnimationFrame(frame);
-  updateAssistant(el, m, false);
-  await saveChat();
-  turn?.release?.();
-  busy = null;
-  setBusy(false);
-  refreshAfterReply();
-  scrollDown();
+  try {
+    const cut = turn?.cut;
+    if (cut) m.interrupted = true;
+    if (cacheKey && !finishing && streamDone && finishReason === "stop" && !m.stopped && !m.interrupted &&
+        !m.error && m.text && m.reasoning && !(m.tools || []).length) {
+      qwen4CacheReplies.set(m, {key: cacheKey, text: m.text, reasoning: m.reasoning});
+    }
+    if (thinkStart && m.thinkSecs == null) m.thinkSecs = (performance.now() - thinkStart) / 1000;
+    const n = usage ? usage.completion_tokens : null;
+    const ended = m.interrupted ? tr("chat.interruptedLower", "interrupted") : tr("chat.stoppedLower", "stopped");
+    if (n && firstAt) {
+      const secs = (performance.now() - firstAt) / 1000;
+      m.meta = tr("chat.tokens", {one: "{n} token", other: "{n} tokens"}, {n: fmt(n), count: n}) + (secs > 0.25 ? ` · ${fmt(n / secs, 1)} tok/s` : "") + (m.stopped ? ` · ${ended}` : "") +
+               (projectionLoaded() ? (settings.esp ? ` · ${tr("chat.projectionOn", "projection on")}` : ` · ${tr("chat.projectionOff", "projection off")}`) : "");
+    } else if (m.stopped) {
+      m.meta = m.interrupted ? tr("chat.interrupted", "Interrupted") : tr("chat.stopped", "Stopped");
+    }
+    for (const t of m.tools || []) if (t.state === "writing" || t.state === "running") { t.state = "skipped"; t.ms = null; }
+    const ran = (m.tools || []).filter((t) => t.state === "done" || t.state === "error").length;
+    if (ran) m.meta = `${m.meta ? `${m.meta} · ` : ""}${tr("chat.toolCalls", {one: "{n} tool call", other: "{n} tool calls"}, {n: ran})}`;
+    if (m.limit) m.meta = `${m.meta || ""} · ${tr("chat.toolLimit", "stopped at the limit of {n} tool rounds (mcp.max_rounds)", {n: m.limit})}`;
+    if (m.fromThinking) m.meta = `${m.meta ? `${m.meta} · ` : ""}${tr("chat.fromStoppedThinking", "answer from the stopped thinking")}`;
+    updateAssistant(el, m, false);
+    await saveChat();
+  } finally {
+    turn?.release?.();
+    if (busy === turn) busy = null;
+    setBusy(false);
+    refreshAfterReply();
+    scrollDown();
+  }
   if (!resuming) {
-    settlePending(cut, jobFinishedCleanly && (!finishReason || ["stop", "length"].includes(finishReason)) && !m.stopped && !m.error && !m.limit);
+    settlePending(!!turn?.cut, jobFinishedCleanly && (!finishReason || ["stop", "length"].includes(finishReason)) && !m.stopped && !m.error && !m.limit);
   }
   return true;
 }

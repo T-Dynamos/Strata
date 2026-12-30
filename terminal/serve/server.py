@@ -10374,6 +10374,20 @@ CHUNKED_BODY_MAX = 256 << 20                # #893: the most a Transfer-Encoding
 
 
 _CHAT_JOBS_LOCK = threading.Lock()
+_LOCAL_CHATS_LOCK = threading.Lock()
+_LOCAL_CHATS_COND = threading.Condition(_LOCAL_CHATS_LOCK)
+_LOCAL_CHATS_SEQ = 0
+_LOCAL_CHATS_EVENTS: list[tuple[int, dict]] = []
+
+
+def _local_chats_broadcast(event: dict) -> None:
+    global _LOCAL_CHATS_SEQ
+    with _LOCAL_CHATS_COND:
+        _LOCAL_CHATS_SEQ += 1
+        _LOCAL_CHATS_EVENTS.append((_LOCAL_CHATS_SEQ, event))
+        if len(_LOCAL_CHATS_EVENTS) > 256:
+            del _LOCAL_CHATS_EVENTS[:-256]
+        _LOCAL_CHATS_COND.notify_all()
 _CHAT_JOBS: dict[str, dict] = {}
 _ASR_LOCK = threading.Lock()
 _ASR_PROC: subprocess.Popen | None = None
@@ -10799,6 +10813,10 @@ def make_handler(svc: Service):
             if path == "/local-chats":
                 if self._authorized():
                     self._local_chats_list()
+                return
+            if path == "/local-chats/events":
+                if self._authorized():
+                    self._local_chats_events()
                 return
             if path.startswith("/local-chats/"):
                 if self._authorized():
@@ -11895,6 +11913,41 @@ def make_handler(svc: Service):
                 return
             self._json(200, data)
 
+        def _local_chats_events(self):
+            chats_dir = self._local_chats_dir()
+            if chats_dir is None:
+                self._json(404, {"error": {"message": "local chats disabled"}})
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "keep-alive")
+            self.send_header("X-Accel-Buffering", "no")
+            self.end_headers()
+            with _LOCAL_CHATS_COND:
+                last_seq = _LOCAL_CHATS_SEQ
+            try:
+                self.wfile.write(b": connected\n\n")
+                self.wfile.flush()
+                while True:
+                    with _LOCAL_CHATS_COND:
+                        pending = [ev for seq, ev in _LOCAL_CHATS_EVENTS if seq > last_seq]
+                        if not pending:
+                            _LOCAL_CHATS_COND.wait(timeout=15.0)
+                            pending = [ev for seq, ev in _LOCAL_CHATS_EVENTS if seq > last_seq]
+                        if _LOCAL_CHATS_SEQ > last_seq:
+                            last_seq = _LOCAL_CHATS_SEQ
+                    if pending:
+                        for ev in pending:
+                            line = f"data: {json.dumps(ev, ensure_ascii=False)}\n\n".encode("utf-8")
+                            self.wfile.write(line)
+                        self.wfile.flush()
+                    else:
+                        self.wfile.write(b": keep-alive\n\n")
+                        self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                return
+
         def _local_chats_save(self):
             if not self._own_page("chats can be saved"):
                 return
@@ -11925,8 +11978,9 @@ def make_handler(svc: Service):
             record["_rev"] = new_rev
             tmp = fp.with_suffix(".json.tmp")
             try:
-                tmp.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
-                tmp.replace(fp)
+                with _LOCAL_CHATS_LOCK:
+                    tmp.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+                    tmp.replace(fp)
             except Exception as exc:
                 try:
                     tmp.unlink(missing_ok=True)
@@ -11934,6 +11988,12 @@ def make_handler(svc: Service):
                     pass
                 self._json(500, {"error": {"message": f"failed to write chat: {exc}"}})
                 return
+            _local_chats_broadcast({
+                "event": "saved",
+                "id": chat_id,
+                "_rev": new_rev,
+                "clientId": str(req.get("clientId") or ""),
+            })
             self._json(200, {"ok": True, "_rev": new_rev})
 
         def _local_chats_delete(self):
@@ -11954,10 +12014,16 @@ def make_handler(svc: Service):
                 self._json(400, {"error": {"message": "invalid chat id"}})
                 return
             try:
-                fp.unlink(missing_ok=True)
+                with _LOCAL_CHATS_LOCK:
+                    fp.unlink(missing_ok=True)
             except Exception as exc:
                 self._json(500, {"error": {"message": f"failed to delete chat: {exc}"}})
                 return
+            _local_chats_broadcast({
+                "event": "deleted",
+                "id": chat_id,
+                "clientId": str(req.get("clientId") or ""),
+            })
             self._json(200, {"ok": True})
 
         def _chat_job_stop(self, job_id: str):
