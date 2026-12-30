@@ -619,7 +619,7 @@ function renderSidebar() {
 }
 function renderSidebarFoot() {
   const unsaved = failures.size > (failures.has("") ? 1 : 0);
-  $("sidebar-foot").textContent = unsaved ? tr("store.title", "Chat list not saved") : tr("sidebar.foot", {one: "{n} chat · kept in this browser", other: "{n} chats · kept in this browser"}, {n: chats.length});
+  $("sidebar-foot").textContent = unsaved ? tr("store.title", "Chat list not saved") : "";
 }
 
 function showChat(c) {
