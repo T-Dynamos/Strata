@@ -10007,9 +10007,11 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
                 if ev.call is not None and ev.call.name in mcp_names:
                     if ev.kind == "tool_start":          # the model has started writing a call: say so at once
                         yield "mcp", {"event": "start", "id": ev.call.id, "name": ev.call.name}
+                    elif ev.kind == "tool_args" and ev.text:
+                        yield "mcp", {"event": "args", "id": ev.call.id, "text": ev.text}
                     elif ev.kind == "tool_call":
                         calls.append(ev.call)
-                    continue                             # its argument pieces are not streamed to the client
+                    continue
                 if ev.kind == "tool_call":
                     own_calls += 1
                 elif ev.kind == "content":

@@ -1658,7 +1658,7 @@ const TOOL_STATE = {writing: ["st-badge--reading", () => tr("tool.writing", "Wri
 function toolHtml(t, k) {
   const [cls, labelOf] = TOOL_STATE[t.state] || ["", () => t.state];
   const label = labelOf();
-  const args = t.arguments == null || (!t.open && t.result != null) ? "" : JSON.stringify(t.arguments, null, 2);
+  const args = t.arguments == null || (!t.open && t.result != null) ? (t.draftArgs || "") : JSON.stringify(t.arguments, null, 2);
   const preview = t.result != null ? String(t.result) : args.replace(/\s+/g, " ");
   let body = "";
   if (t.open) {
@@ -1753,7 +1753,9 @@ function onTool(m, x) {
   m.tools = m.tools || [];
   let t = m.tools.find((y) => y.id === x.id);
   if (!t) { t = {id: x.id, name: x.name, at: m.text.length, rat: m.reasoning.length, state: "writing"}; m.tools.push(t); }
-  if (x.event === "call") {
+  if (x.event === "args" && typeof x.text === "string") {
+    t.draftArgs = (t.draftArgs || "") + x.text;
+  } else if (x.event === "call") {
     Object.assign(t, {name: x.name, server: x.server, tool: x.tool, arguments: x.arguments, round: x.round, state: "running"});
   } else if (x.event === "result") {
     Object.assign(t, {result: x.text, ok: x.ok, chars: x.chars, truncated: x.truncated, ms: x.ms, images: x.images || [], vision: x.vision === true,
@@ -2209,7 +2211,8 @@ async function consumeChatJob(jobId, el, m, opts = {}) {
   const finishing = !!opts.finishing;
   const cacheKey = opts.cacheKey || null;
   const resuming = !!opts.resuming;
-  busy = {controller, msg: m, jobId, cut: false, cutAfterTool: false};
+  const prevRelease = busy?.release;
+  busy = {controller, msg: m, jobId, cut: false, cutAfterTool: false, release: prevRelease};
   setBusy(true);
   paintLive();
   saveActiveJob(jobId, m);
