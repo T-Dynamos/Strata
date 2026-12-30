@@ -26,10 +26,6 @@
 </head>
 <body>
 <header class="st-header">
-  <a class="st-header__brand" href="https://github.com/Niko1221/Strata" target="_blank" rel="noopener noreferrer" title="Strata on GitHub" data-i18n-title="header.github" aria-label="Strata on GitHub">
-    <svg viewBox="0 0 48 48" width="30" height="30" fill="currentColor" aria-hidden="true">
-      <rect x="11" y="9" width="26" height="7" rx="3.5"/><rect x="5" y="20.5" width="38" height="7" rx="3.5" fill="#10b981"/><rect x="11" y="32" width="26" height="7" rx="3.5"/>
-    </svg><span>strata</span></a>
   <nav class="st-tabs" role="tablist" aria-label="Views" data-i18n-label="tab.views">
     <button class="st-tab" role="tab" id="tab-btn-chat" aria-controls="view-chat" aria-selected="true" data-tab="chat">
       <svg class="st-icon st-icon--sm"><use href="web/sprite.svg#i-chat"/></svg><span data-i18n="tab.chat">Chat</span></button>
@@ -378,7 +374,7 @@
       <button class="st-toggle" id="s-show" role="switch" aria-checked="true" aria-label="Show thinking" data-i18n-label="drawer.showThinking"></button></div>
     <div class="toggle-row"><span><span data-i18n="drawer.math">Render math</span><br><span class="muted small"
       data-i18n="drawer.mathNote">Display equations as formatted math.</span></span>
-      <button class="st-toggle" id="s-math" role="switch" aria-checked="false" aria-label="Render math" data-i18n-label="drawer.math"></button></div>
+      <button class="st-toggle" id="s-math" role="switch" aria-checked="true" aria-label="Render math" data-i18n-label="drawer.math"></button></div>
     <div class="toggle-row" id="mcp-row" hidden><span><span data-i18n="drawer.mcp">Use tools from MCP servers</span><br><span class="muted small"
       id="mcp-row-sub">the model may call them while it answers</span></span>
       <button class="st-toggle" id="s-mcp" role="switch" aria-checked="true" aria-label="Use tools from MCP servers" data-i18n-label="drawer.mcp"></button></div>
@@ -393,10 +389,10 @@
       <h3 class="drawer-group__title" id="g-chats" data-i18n="drawer.chats">Chats</h3>
       <div class="toggle-row"><span><span data-i18n="drawer.list">Saved chats list</span><br><span class="muted small"
         data-i18n="drawer.listNote">Keep multiple conversations in this browser.</span></span>
-        <button class="st-toggle" id="s-list" role="switch" aria-checked="false" aria-label="Saved chats list" data-i18n-label="drawer.list"></button></div>
+        <button class="st-toggle" id="s-list" role="switch" aria-checked="true" aria-label="Saved chats list" data-i18n-label="drawer.list"></button></div>
       <div class="toggle-row"><span><span data-i18n="drawer.edit">Edit and rewind messages</span><br><span class="muted small"
         data-i18n="drawer.editNote">Edit replies, regenerate or return to an earlier message.</span></span>
-        <button class="st-toggle" id="s-edit" role="switch" aria-checked="false" aria-label="Edit and rewind messages" data-i18n-label="drawer.edit"></button></div>
+        <button class="st-toggle" id="s-edit" role="switch" aria-checked="true" aria-label="Edit and rewind messages" data-i18n-label="drawer.edit"></button></div>
       <div class="st-field">
         <label class="st-label" for="s-busy"><span data-i18n="drawer.busy">While the model replies</span></label>
         <div class="seg seg--3" id="s-busy" role="radiogroup" aria-label="While the model replies" data-i18n-label="drawer.busy">

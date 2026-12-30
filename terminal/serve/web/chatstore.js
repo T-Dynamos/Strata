@@ -3,8 +3,27 @@
 "use strict";
 (function (root) {
   function createChatStore({indexedDB: idb, onProblem = () => {}} = {}) {
-    let db = null, opening;
+    let db = null, opening, remote = false, remoteRows = null, remoteQueue = Promise.resolve();
     const revisions = new Map();
+    const useRemoteProbe = idb === undefined && typeof root.fetch === "function" && typeof root.location === "object";
+    function authHeaders(json = false) {
+      const h = json ? {"Content-Type": "application/json"} : {};
+      try { if (typeof root.headers === "function") return root.headers(json); } catch {}
+      return h;
+    }
+    async function probeRemote() {
+      if (!useRemoteProbe) return false;
+      try {
+        const r = await root.fetch("local-chats", {headers: authHeaders(false)});
+        if (!r.ok) return false;
+        const j = await r.json();
+        if (!j || !j.enabled) return false;
+        remoteRows = Array.isArray(j.chats) ? j.chats : [];
+        return true;
+      } catch {
+        return false;
+      }
+    }
     function open() {
       return new Promise((resolve) => {
         let r, blocked = false;
@@ -26,14 +45,33 @@
       });
     }
     function start() {
-      if (!opening) opening = open().then((d) => {
-        db = d;
-        if (!db) onProblem("memory");
-        return !!db;
+      if (!opening) opening = probeRemote().then((ok) => {
+        if (ok) { remote = true; return true; }
+        return open().then((d) => {
+          db = d;
+          if (!db) onProblem("memory");
+          return !!db;
+        });
       });
       return opening;
     }
     function all() {
+      if (remote) {
+        const cached = remoteRows;
+        remoteRows = null;
+        if (cached) {
+          for (const c of cached) revisions.set(c.id, c._rev ?? null);
+          return Promise.resolve(cached);
+        }
+        return root.fetch("local-chats", {headers: authHeaders(false)})
+          .then((r) => (r.ok ? r.json() : {chats: []}))
+          .then((j) => {
+            const rows = Array.isArray(j?.chats) ? j.chats : [];
+            for (const c of rows) revisions.set(c.id, c._rev ?? null);
+            return rows;
+          })
+          .catch(() => { onProblem("memory"); return []; });
+      }
       return new Promise((resolve) => {
         if (!db) { resolve([]); return; }
         // Never treat a failed read as an empty database ready to import into.
@@ -52,6 +90,32 @@
     // Read and write in the same serialized transaction. Only advance the local marker at commit, never on a failed
     // request. A deleted record cannot be recreated from a stale tab. A deliberate Undo in the deleting tab may add it.
     function write(id, chat, restore = false, strict = false) {
+      if (remote) {
+        const run = () => {
+          const rev = Date.now().toString(36) + "-" + Math.random().toString(36).slice(2);
+          const url = chat ? "local-chats/save" : "local-chats/delete";
+          const body = chat
+            ? {chat, restore, rev, ...(revisions.has(id) ? {expected_rev: revisions.get(id)} : {expected_rev: null})}
+            : {id};
+          return root.fetch(url, {method: "POST", headers: authHeaders(true), body: JSON.stringify(body)})
+            .then(async (r) => {
+              if (r.status === 409) { onProblem("conflict", id); return false; }
+              if (!r.ok) { onProblem("failed", id); return false; }
+              if (chat) {
+                let j = {};
+                try { j = await r.json(); } catch {}
+                revisions.set(id, j._rev || rev);
+              } else {
+                revisions.delete(id);
+              }
+              return true;
+            })
+            .catch(() => { onProblem("failed", id); return false; });
+        };
+        const p = remoteQueue.then(run, run);
+        remoteQueue = p.then(() => undefined, () => undefined);
+        return p;
+      }
       if (!db) return Promise.resolve(true); // the visible list is memory-only
       return new Promise((resolve) => {
         let t, problem, conflict = false;
@@ -93,6 +157,14 @@
     // Look up only the record that conflicted. Do not refresh other
     // revision markers behind the corresponding in-memory transcripts.
     function current(id) {
+      if (remote) {
+        return root.fetch("local-chats/" + encodeURIComponent(id), {headers: authHeaders(false)})
+          .then((r) => {
+            if (r.status === 404) return undefined;
+            if (!r.ok) throw Error("Unavailable");
+            return r.json();
+          });
+      }
       return new Promise((resolve,reject) => {
         if (!db) return reject(Error("Unavailable"));
         const req = db.transaction("chats").objectStore("chats").get(id);
@@ -101,7 +173,7 @@
       });
     }
     return {start, all, current, put: (chat, strict) => write(chat.id, chat, false, strict), restore: (chat) => write(chat.id, chat, true), remove: (id) => write(id, null),
-            get usable() { return !!db; }};
+            get usable() { return remote || !!db; }, get isRemote() { return remote; }};
   }
   const api = {createChatStore};
   root.StrataChatStore = api;

@@ -357,7 +357,7 @@ function setMessages(next) {
 }
 function saveChat({interrupted = false, reserve = false} = {}) {
   if (chatsLoading) return;
-  const clean = H.cleanMessages(messages);
+  const clean = H.cleanMessages(messages, !!chatStore.isRemote);
   if (interrupted && busy && busy.msg === messages.at(-1)) {
     const m = clean.at(-1);
     if (!m.text && !m.reasoning && !m.tools?.length) {

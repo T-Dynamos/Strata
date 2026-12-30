@@ -1577,8 +1577,8 @@ function markdown(text, ctx) {
 // fields: the server picks the card's set for the request's thinking state (thinking 1.0 / 0.95 / 20, not thinking
 // 0.7 / 0.8 / 20 with a presence penalty). Before 0.1.45 the page sent 0.6 itself; a stored 0.6 with the other two
 // values untouched counts as "not set" too.
-const DEFAULTS = {thinking: "high", temperature: 1.0, top_p: 0.95, top_k: 20, max: "", seed: "", show: true, esp: true, mcp: true, math: false,
-                  chatList: false, chatEdit: false, whileBusy: "wait"};
+const DEFAULTS = {thinking: "high", temperature: 1.0, top_p: 0.95, top_k: 20, max: "", seed: "", show: true, esp: true, mcp: true, math: true,
+                  chatList: true, chatEdit: true, whileBusy: "wait"};
 const OLD_DEFAULT_TEMPERATURE = 0.6;
 function samplingUntouched(s) {
   const t = +s.temperature;
@@ -2245,7 +2245,9 @@ async function consumeChatJob(jobId, el, m, opts = {}) {
     if (!r.ok) {
       if (r.status === 404 && resuming) {
         clearActiveJob(jobId);
+        const turn = busy;
         busy = null;
+        turn?.release?.();
         setBusy(false);
         return false;
       }
@@ -2346,12 +2348,14 @@ async function consumeChatJob(jobId, el, m, opts = {}) {
   if (ran) m.meta = `${m.meta ? `${m.meta} · ` : ""}${tr("chat.toolCalls", {one: "{n} tool call", other: "{n} tool calls"}, {n: ran})}`;
   if (m.limit) m.meta = `${m.meta || ""} · ${tr("chat.toolLimit", "stopped at the limit of {n} tool rounds (mcp.max_rounds)", {n: m.limit})}`;
   if (m.fromThinking) m.meta = `${m.meta ? `${m.meta} · ` : ""}${tr("chat.fromStoppedThinking", "answer from the stopped thinking")}`;
+  const turn = busy;
+  if (frame) cancelAnimationFrame(frame);
+  updateAssistant(el, m, false);
+  await saveChat();
+  turn?.release?.();
   busy = null;
   setBusy(false);
   refreshAfterReply();
-  if (frame) cancelAnimationFrame(frame);
-  updateAssistant(el, m, false);
-  saveChat();
   scrollDown();
   if (!resuming) {
     settlePending(cut, jobFinishedCleanly && (!finishReason || ["stop", "length"].includes(finishReason)) && !m.stopped && !m.error && !m.limit);
@@ -2559,11 +2563,13 @@ async function generateReply(opts = {}) {
       m.error = e.message || String(e);
       toast("error", tr("toast.requestFailed", "The request failed"), m.error, 6000);
     }
+    const turn = busy;
+    updateAssistant(el, m, false);
+    await saveChat();
+    turn?.release?.();
     busy = null;
     setBusy(false);
     refreshAfterReply();
-    updateAssistant(el, m, false);
-    saveChat();
     scrollDown();
     return;
   }
@@ -2780,12 +2786,19 @@ function syncFileAction() {
   if (action) action.disabled = !!busy || !!panel || chatsLoading || readingFiles() ||
     (!$("input").value.trim() && !attachments.length);
 }
+const dismissedEarlierNotices = new Set((() => {
+  try { return JSON.parse(localStorage.getItem("strata.dismissedFileNotices") || "[]"); } catch { return []; }
+})());
+function persistDismissedNotices() {
+  try { localStorage.setItem("strata.dismissedFileNotices", JSON.stringify([...dismissedEarlierNotices])); } catch {}
+}
 function renderFileNotice() {
   const issues = fileIssues.get(attachments) || [];
   const previous = $("file-notice");
   // A restored name is informational. Only an attempted attachment or an edited turn blocks Send.
-  const earlier = !imageMode && !issues.length && messages.some(m => m.role === "user" &&
-    m.files?.some(f => typeof f.text !== "string" && !attachments.some(a => a.name === f.name)));
+  const earlierKey = typeof chatId !== "undefined" ? chatId : "_default";
+  const earlier = !imageMode && !issues.length && !dismissedEarlierNotices.has(earlierKey) && messages.some(m => m.role === "user" &&
+    m.files?.some(f => (f.kind === "pdf" ? !f.pages?.length : typeof f.text !== "string") && !attachments.some(a => a.name === f.name)));
   if (!issues.length && !earlier) { previous?.remove(); return; }
   const notice = node("div", "history-undo file-notice" + (issues.length ? " st-toast--warn" : ""));
   notice.id = "file-notice";
@@ -2796,6 +2809,14 @@ function renderFileNotice() {
   picker.type = "button";
   picker.onclick = () => $("file").click();
   notice.append(description, picker);
+  if (!issues.length && earlier) {
+    const dismiss = node("button", "st-btn st-btn--icon");
+    dismiss.type = "button";
+    dismiss.innerHTML = icon("x");
+    dismiss.setAttribute("aria-label", tr("common.dismiss", "Dismiss"));
+    dismiss.onclick = () => { dismissedEarlierNotices.add(earlierKey); persistDismissedNotices(); notice.remove(); };
+    notice.append(dismiss);
+  }
   if (issues.length) {
     const sendAnyway = node("button", "st-btn st-btn--secondary", issues.length === 1 ?
       tr("file.without", "Send without file") : tr("file.withoutMany", "Send without these files"));
@@ -3329,7 +3350,9 @@ $("s-apply").onclick = async () => {
     loadDrawer(prev);
     return;
   }
-  const saved = store.set("sampling", {...settings, samplingVersion:1});
+  const savedPayload = {...settings, samplingVersion:1};
+  const saved = store.set("sampling", savedPayload);
+  fetch("local-settings", {method:"POST", headers:headers(true), body:JSON.stringify({settings:savedPayload})}).catch(() => {});
   const feedback = saved ? tr("drawer.saved", "Chat settings saved") :
     tr("drawer.temporary", "This browser couldn't save your settings. Changes apply in this tab until reload.");
   const mathChanged = settings.math !== prev.math;
@@ -3860,4 +3883,29 @@ document.addEventListener("keydown", (e) => {
     setHeaderHidden(document.documentElement.dataset.header !== "hidden");
   }
 });
+async function loadLocalSettings() {
+  try {
+    const r = await fetch("local-settings", {headers: headers(false)});
+    if (!r.ok) return;
+    const j = await r.json();
+    if (!j?.enabled || !j.settings || typeof j.settings !== "object") return;
+    const prevMath = !!settings.math;
+    const prevList = !!settings.chatList;
+    settings = {...DEFAULTS, ...j.settings, samplingVersion: 1};
+    store.set("sampling", settings);
+    if (typeof loadDrawer === "function") loadDrawer(settings);
+    if (prevList !== !!settings.chatList && typeof setChatList === "function") {
+      await setChatList(settings.chatList, false);
+    }
+    if (prevMath !== !!settings.math) {
+      StrataMath.reset();
+      for (const el of $("chat").querySelectorAll(".st-msg--assistant")) {
+        const m = messages[+el.dataset.i];
+        if (m) updateAssistant(el, m, busy?.msg === m);
+      }
+    }
+    if (typeof syncActions === "function") syncActions();
+  } catch {}
+}
+loadLocalSettings();
 start();

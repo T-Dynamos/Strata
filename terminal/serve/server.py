@@ -10792,6 +10792,22 @@ def make_handler(svc: Service):
             path = self.path.split("?")[0].rstrip("/")
             if path.startswith("/v1/") and self._foreign_page(body=False):
                 return
+            if path == "/local-settings":
+                if self._authorized():
+                    self._local_settings_get()
+                return
+            if path == "/local-chats":
+                if self._authorized():
+                    self._local_chats_list()
+                return
+            if path.startswith("/local-chats/"):
+                if self._authorized():
+                    parts = path.split("/")
+                    if len(parts) == 3:
+                        self._local_chats_get(parts[2])
+                    else:
+                        self._json(404, {"error": {"message": "not found"}})
+                return
             if path.startswith("/chat-jobs/") and path.endswith("/events"):
                 if self._authorized():
                     parts = path.split("/")
@@ -11241,6 +11257,15 @@ def make_handler(svc: Service):
                 return
             if path == "/transcribe":
                 self._transcribe()
+                return
+            if path == "/local-settings":
+                self._local_settings_post()
+                return
+            if path == "/local-chats/save":
+                self._local_chats_save()
+                return
+            if path == "/local-chats/delete":
+                self._local_chats_delete()
                 return
             if path == "/chat-jobs":
                 self._chat_job_start()
@@ -11770,6 +11795,170 @@ def make_handler(svc: Service):
             except (BrokenPipeError, ConnectionResetError, OSError):
                 # Browser disconnected or reloaded; detached worker keeps running.
                 return
+
+        def _local_settings_path(self) -> Path | None:
+            raw = os.environ.get("STRATA_WEBUI_SETTINGS_FILE", "").strip()
+            if raw:
+                return Path(raw).expanduser().resolve()
+            chats_dir = self._local_chats_dir()
+            return (chats_dir.parent / "webui-settings.json") if chats_dir is not None else None
+
+        def _local_settings_get(self):
+            fp = self._local_settings_path()
+            if fp is None:
+                self._json(200, {"enabled": False, "settings": None})
+                return
+            data = None
+            if fp.is_file():
+                try:
+                    loaded = json.loads(fp.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        data = loaded
+                except Exception:
+                    data = None
+            self._json(200, {"enabled": True, "settings": data})
+
+        def _local_settings_post(self):
+            if not self._own_page("settings can be saved"):
+                return
+            fp = self._local_settings_path()
+            if fp is None:
+                self._json(404, {"error": {"message": "local settings disabled"}})
+                return
+            try:
+                req = json.loads(self._body() or b"{}")
+            except Exception:
+                self._json(400, {"error": {"message": "invalid JSON"}})
+                return
+            settings_obj = req.get("settings") if isinstance(req, dict) and "settings" in req else req
+            if not isinstance(settings_obj, dict):
+                self._json(400, {"error": {"message": "settings must be an object"}})
+                return
+            fp.parent.mkdir(parents=True, exist_ok=True)
+            tmp = fp.with_suffix(".json.tmp")
+            try:
+                tmp.write_text(json.dumps(settings_obj, ensure_ascii=False, indent=2), encoding="utf-8")
+                tmp.replace(fp)
+            except Exception as exc:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except Exception:
+                    pass
+                self._json(500, {"error": {"message": f"failed to write settings: {exc}"}})
+                return
+            self._json(200, {"ok": True})
+
+        def _local_chats_dir(self) -> Path | None:
+            raw = os.environ.get("STRATA_CHATS_DIR", "").strip()
+            if not raw:
+                return None
+            p = Path(raw).expanduser().resolve()
+            p.mkdir(parents=True, exist_ok=True)
+            return p
+
+        def _local_chat_path(self, chats_dir: Path, chat_id: str) -> Path | None:
+            if not isinstance(chat_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", chat_id):
+                return None
+            return chats_dir / f"{chat_id}.json"
+
+        def _local_chats_list(self):
+            chats_dir = self._local_chats_dir()
+            if chats_dir is None:
+                self._json(200, {"enabled": False, "chats": []})
+                return
+            rows = []
+            for fp in sorted(chats_dir.glob("*.json")):
+                try:
+                    data = json.loads(fp.read_text(encoding="utf-8"))
+                    if isinstance(data, dict) and data.get("id"):
+                        rows.append(data)
+                except Exception:
+                    continue
+            self._json(200, {"enabled": True, "chats": rows})
+
+        def _local_chats_get(self, chat_id: str):
+            chats_dir = self._local_chats_dir()
+            if chats_dir is None:
+                self._json(404, {"error": {"message": "local chats disabled"}})
+                return
+            fp = self._local_chat_path(chats_dir, chat_id)
+            if fp is None:
+                self._json(400, {"error": {"message": "invalid chat id"}})
+                return
+            if not fp.is_file():
+                self._json(404, {"error": {"message": "chat not found"}})
+                return
+            try:
+                data = json.loads(fp.read_text(encoding="utf-8"))
+            except Exception as exc:
+                self._json(500, {"error": {"message": f"failed to read chat: {exc}"}})
+                return
+            self._json(200, data)
+
+        def _local_chats_save(self):
+            if not self._own_page("chats can be saved"):
+                return
+            chats_dir = self._local_chats_dir()
+            if chats_dir is None:
+                self._json(404, {"error": {"message": "local chats disabled"}})
+                return
+            try:
+                req = json.loads(self._body() or b"{}")
+            except Exception:
+                self._json(400, {"error": {"message": "invalid JSON"}})
+                return
+            chat = req.get("chat") if isinstance(req, dict) else None
+            if not isinstance(chat, dict):
+                self._json(400, {"error": {"message": "missing chat object"}})
+                return
+            chat_id = chat.get("id")
+            fp = self._local_chat_path(chats_dir, chat_id)
+            if fp is None:
+                self._json(400, {"error": {"message": "invalid chat id"}})
+                return
+            restore = bool(req.get("restore"))
+            if restore and fp.exists():
+                self._json(409, {"error": {"message": "conflict"}, "conflict": True})
+                return
+            new_rev = str(req.get("rev") or f"{int(time.time() * 1000)}-{os.urandom(4).hex()}")
+            record = dict(chat)
+            record["_rev"] = new_rev
+            tmp = fp.with_suffix(".json.tmp")
+            try:
+                tmp.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+                tmp.replace(fp)
+            except Exception as exc:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except Exception:
+                    pass
+                self._json(500, {"error": {"message": f"failed to write chat: {exc}"}})
+                return
+            self._json(200, {"ok": True, "_rev": new_rev})
+
+        def _local_chats_delete(self):
+            if not self._own_page("chats can be deleted"):
+                return
+            chats_dir = self._local_chats_dir()
+            if chats_dir is None:
+                self._json(404, {"error": {"message": "local chats disabled"}})
+                return
+            try:
+                req = json.loads(self._body() or b"{}")
+            except Exception:
+                self._json(400, {"error": {"message": "invalid JSON"}})
+                return
+            chat_id = req.get("id") if isinstance(req, dict) else None
+            fp = self._local_chat_path(chats_dir, chat_id)
+            if fp is None:
+                self._json(400, {"error": {"message": "invalid chat id"}})
+                return
+            try:
+                fp.unlink(missing_ok=True)
+            except Exception as exc:
+                self._json(500, {"error": {"message": f"failed to delete chat: {exc}"}})
+                return
+            self._json(200, {"ok": True})
 
         def _chat_job_stop(self, job_id: str):
             """Explicitly cancel a detached chat job."""

@@ -29,8 +29,16 @@
   // (#5998 review) only a preview this page makes is kept: a JPEG data URL of at most THUMB_MAX_CHARS, so a stored chat stays small
   const THUMB_SIDE = 480, THUMB_QUALITY = 0.72, THUMB_MAX_CHARS = 200000, THUMB_WAIT_MS = 5000;
   const validThumb = (t) => typeof t === "string" && t.length <= THUMB_MAX_CHARS && /^data:image\/jpeg;base64,[A-Za-z0-9+/]+=*$/.test(t);
-  const cleanMessages = (list) => list.map((m) => ({...m, images: (m.images || []).map((i) => (validThumb(i.thumb) ? {name: i.name, thumb: i.thumb} : {name: i.name})),
-                                                    files: (m.files || []).map((f) => (f.kind === "pdf" ? {name: f.name, kind: "pdf", ...(f.pageCount ? {pageCount: f.pageCount} : {})} : {name: f.name}))}));
+  const cleanMessages = (list, keepContents = false) => list.map((m) => ({
+    ...m,
+    images: (m.images || []).map((i) => (keepContents && i.url ? {name: i.name, url: i.url, ...(validThumb(i.thumb) ? {thumb: i.thumb} : {})} : validThumb(i.thumb) ? {name: i.name, thumb: i.thumb} : {name: i.name})),
+    files: (m.files || []).map((f) => {
+      if (f.kind === "pdf") {
+        return {name: f.name, kind: "pdf", ...(f.pageCount ? {pageCount: f.pageCount} : {}), ...(keepContents && Array.isArray(f.pages) && f.pages.length ? {pages: f.pages} : {})};
+      }
+      return keepContents && typeof f.text === "string" ? {name: f.name, text: f.text} : {name: f.name};
+    }),
+  }));
   // Null for a failed or unsupported thumbnail. Decode failures can also flag a corrupt original.
   // Never reject or block a draft indefinitely.
   function makeThumb(dataUrl, deps, waitMs = THUMB_WAIT_MS) {
