@@ -546,6 +546,7 @@ function chatItem(c, numbers) {
   row.dataset.id = c.id;
   row.innerHTML = `<button class="chat-item__title" data-open-chat title="${esc(t)}">${esc(t)}</button>` +
     `<span class="chat-item__actions">` +
+    `<button class="st-btn st-btn--icon" data-duplicate aria-label="${esc(tr("sidebar.duplicate", "Duplicate this chat"))}" title="${esc(tr("sidebar.duplicateShort", "Duplicate"))}">${icon("copy")}</button>` +
     `<button class="st-btn st-btn--icon" data-rename aria-label="${esc(tr("sidebar.rename", "Rename this chat"))}" title="${esc(tr("sidebar.renameShort", "Rename"))}">${icon("edit")}</button>` +
     `<button class="st-btn st-btn--icon" data-delete aria-label="${esc(tr("sidebar.delete", "Delete this chat"))}" title="${esc(tr("sidebar.deleteShort", "Delete"))}">${icon("trash")}</button>` +
     `</span>`;
@@ -713,6 +714,26 @@ function resumePurges() {
       if (until) setTimeout(() => purgeDeleted(id),Math.max(0,until-Date.now()));
     }
   } catch {}
+}
+async function duplicateChat(c) {
+  if (chatsLoading || !listOn || !canSwitch()) return;
+  const copy = JSON.parse(JSON.stringify(c));
+  copy.id = H.newChat().id;
+  copy.title = `${H.chatTitle(c, untitled())} (copy)`;
+  copy.time = Date.now();
+  delete copy._rev;
+  chats.push(copy);
+  sidebarCache = null;
+  const ok = await persist(copy, false, false);
+  if (!ok) {
+    const i = chats.indexOf(copy);
+    if (i >= 0) chats.splice(i, 1);
+    renderSidebar();
+    return;
+  }
+  renderSidebar();
+  toast("info", tr("chat.duplicated", "Chat duplicated"), copy.title);
+  openChat(copy.id);
 }
 function deleteChat(c) {
   if (chatsLoading || !listOn) return;
@@ -1106,6 +1127,7 @@ function initChats() {
     if (!row) return;
     const c = chats.find((x) => x.id === row.dataset.id);
     if (!c) return;
+    if (e.target.closest("[data-duplicate]")) { duplicateChat(c); return; }
     if (e.target.closest("[data-delete]")) { deleteChat(c); return; }
     if (e.target.closest("[data-rename]")) { renameChat(row, c); return; }
     openChat(c.id);

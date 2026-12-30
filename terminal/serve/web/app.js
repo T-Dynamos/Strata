@@ -1598,6 +1598,24 @@ function msgEl(m, i) {
   const el = document.createElement("div");
   el.className = `st-msg st-msg--${m.role}`;
   el.dataset.i = i;
+  if (m.role === "compact") {
+    el.className = "st-msg st-msg--compact";
+    const wrap = node("div", "compact-boundary");
+    const line = node("div", "compact-boundary__line");
+    const count = m.droppedCount ? ` · ${m.droppedCount} earlier messages` : "";
+    const lbl = node("span", "compact-boundary__label", `Context compacted${count} · ${timeStr(m.time)}`);
+    line.appendChild(lbl);
+    wrap.appendChild(line);
+    if (m.text) {
+      const det = node("details", "st-collapse compact-boundary__details");
+      const sum = node("summary", "", "View compacted summary");
+      const body = node("div", "st-collapse__body", m.text);
+      det.append(sum, body);
+      wrap.appendChild(det);
+    }
+    el.appendChild(wrap);
+    return el;
+  }
   if (m.role === "user") {
     if (m.files && m.files.length) {
       const wrap = document.createElement("div");
@@ -1990,8 +2008,22 @@ function canReplayQwen4Reply(m) {
 }
 function apiMessages() {
   const out = [];
-  for (const m of messages) {
-    if (m.imageTask) continue;  // Generation is a separate, prompt-only API. Never replay it as chat context.
+  let startIdx = 0;
+  let lastCompact = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i]?.role === "compact" && messages[i]?.text) {
+      lastCompact = i;
+      break;
+    }
+  }
+  if (lastCompact >= 0) {
+    out.push({role: "user", content: "[Summary of earlier compacted conversation]\n" + messages[lastCompact].text});
+    out.push({role: "assistant", content: "Understood. I have the summary of our earlier conversation and will continue from here."});
+    startIdx = lastCompact + 1;
+  }
+  for (let i = startIdx; i < messages.length; i++) {
+    const m = messages[i];
+    if (!m || m.imageTask || m.role === "compact") continue;  // Generation is a separate, prompt-only API. Never replay it as chat context.
     if (m.role === "user") {
       const pdfPages = (m.files || []).flatMap((f) => (f.kind === "pdf" && Array.isArray(f.pages) ? f.pages : []));
       const imgs = health.images ? [...(m.images || []), ...pdfPages].filter((i) => i && i.url) : [];
@@ -3883,6 +3915,79 @@ function setHeaderHidden(hidden) {
 }
 if ($("header-toggle")) $("header-toggle").onclick = () => setHeaderHidden(true);
 if ($("header-show")) $("header-show").onclick = () => setHeaderHidden(false);
+let compacting = false;
+async function compactChat() {
+  if (compacting || busy || chatsLoading || panel) return;
+  let lastCompact = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i]?.role === "compact") { lastCompact = i; break; }
+  }
+  const activeSlice = messages.slice(lastCompact + 1).filter((m) => m && !m.imageTask && m.role !== "compact");
+  if (activeSlice.length < 3) {
+    toast("warn", "Nothing to compact", "Need at least 3 messages after the last compaction boundary.");
+    return;
+  }
+  const keepTail = 2;
+  const splitPoint = messages.length - keepTail;
+  if (splitPoint <= lastCompact + 1) {
+    toast("warn", "Nothing to compact", "Not enough earlier messages to summarize.");
+    return;
+  }
+  const toSummarize = [];
+  if (lastCompact >= 0 && messages[lastCompact]?.text) {
+    toSummarize.push({role: "user", content: "[Previous summary]\n" + messages[lastCompact].text});
+  }
+  for (let i = lastCompact + 1; i < splitPoint; i++) {
+    const m = messages[i];
+    if (!m || m.imageTask || m.role === "compact") continue;
+    const content = m.role === "user" ? (userText(m) || "") : (m.text || "");
+    if (content.trim()) toSummarize.push({role: m.role === "user" ? "user" : "assistant", content: content.slice(0, 8000)});
+  }
+  if (!toSummarize.length) return;
+  compacting = true;
+  const btn = $("compact-btn");
+  if (btn) btn.disabled = true;
+  toast("info", "Compacting context…", `Summarizing ${toSummarize.length} earlier messages.`);
+  try {
+    const r = await fetch("v1/chat/completions", {
+      method: "POST",
+      headers: headers(true),
+      body: JSON.stringify({
+        model: health.model || undefined,
+        stream: false,
+        strata_mcp: false,
+        reasoning_effort: "none",
+        temperature: 0.2,
+        max_tokens: 1024,
+        messages: [
+          {role: "system", content: "Summarize the conversation so far concisely and accurately for continuing the chat. Preserve key facts, user preferences, decisions, code/file paths, exact numbers, errors, and open next steps. Output only the summary."},
+          ...toSummarize,
+          {role: "user", content: "Write the concise continuation summary now."},
+        ],
+      }),
+    });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    const j = await r.json();
+    const summary = String(j?.choices?.[0]?.message?.content || "").trim();
+    if (!summary) throw new Error("Empty summary returned.");
+    messages.splice(splitPoint, 0, {
+      role: "compact",
+      text: summary,
+      droppedCount: toSummarize.length,
+      time: Date.now(),
+    });
+    renderChat();
+    await saveChat();
+    scrollDown();
+    toast("info", "Context compacted", `Boundary inserted (${toSummarize.length} messages summarized).`);
+  } catch (err) {
+    toast("error", "Compaction failed", String(err?.message || err));
+  } finally {
+    compacting = false;
+    if (btn) btn.disabled = false;
+  }
+}
+if ($("compact-btn")) $("compact-btn").onclick = () => compactChat();
 document.addEventListener("keydown", (e) => {
   if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.key.toLowerCase() === "h") {
     e.preventDefault();
