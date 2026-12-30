@@ -1730,13 +1730,24 @@ function hydrateToolImages(root) {
 }
 // the answer's text with the tool blocks where the model called them
 // math (opt-in, serve/web/math.js): formulas become placeholders before the Markdown runs and are drawn after it
-function inlineThinkHtml(m, key, text, activeNow) {
+function fmtThinkSecs(s) {
+  if (s == null || !Number.isFinite(s) || s < 0) return "";
+  if (s < 60) return `${fmt(s, 1)} s`;
+  const mins = Math.floor(s / 60);
+  const secs = Math.round(s % 60);
+  return `${mins}m ${secs}s`;
+}
+function inlineThinkHtml(m, key, text, activeNow, isLast = false) {
   const clean = text.trim();
   if (!clean) return "";
   const state = (m._thinkState = m._thinkState || {});
   const touched = Object.prototype.hasOwnProperty.call(state, key);
   const open = touched ? state[key] : (activeNow && settings.show);
-  const label = activeNow ? tr("think.now", "Thinking…") : tr("think.done", "Thoughts");
+  const dur = !activeNow && isLast && m.thinkSecs != null ? fmtThinkSecs(m.thinkSecs) : "";
+  const liveDur = activeNow && busy?.msg === m && busy?.thinkStart ? fmtThinkSecs((performance.now() - busy.thinkStart) / 1000) : "";
+  const label = activeNow
+    ? (liveDur ? `Thinking… ${liveDur}` : tr("think.now", "Thinking…"))
+    : (dur ? `Thought for ${dur}` : tr("think.done", "Thoughts"));
   return `<details class="st-collapse think think--inline" data-rkey="${esc(key)}"${touched ? ' data-touched="1"' : ""}${open ? " open" : ""}>` +
     `<summary>${icon("thinking", "st-icon st-icon--sm")}<span class="think-title">${esc(label)}</span>${icon("chevron", "st-icon st-icon--sm st-chev")}</summary>` +
     `<div class="st-collapse__body thinking">${esc(clean)}</div></details>`;
@@ -1760,7 +1771,7 @@ function answerHtml(m, streaming = false, index = 0) {
     if (!ctx.collect && m.tools?.length && r.length > rpos) {
       const tailText = text.slice(pos);
       const activeNow = streaming && !tailText && !m.fromThinking;
-      html += inlineThinkHtml(m, `r${m.tools.length}`, r.slice(rpos), activeNow);
+      html += inlineThinkHtml(m, `r${m.tools.length}`, r.slice(rpos), activeNow, true);
     }
     return html + answerMarkdown(text.slice(pos));
   }, streaming, index);
@@ -1841,8 +1852,9 @@ function updateAssistant(el, m, streaming) {
   } else if (m.reasoning && det) {
     det.hidden = false;
     const thinkingNow = streaming && busy?.msg === m && busy.thinking && !m.fromThinking;   // finishing a stopped reply thinks no further (#5508)
-    el.querySelector(".think-title").textContent = thinkingNow ? tr("think.now", "Thinking…") :
-      m.thinkSecs != null ? tr("think.for", "Thought for {s} s", {s: fmt(m.thinkSecs, 1)}) : tr("think.done", "Thoughts");
+    el.querySelector(".think-title").textContent = thinkingNow
+      ? (busy?.thinkStart ? `Thinking… ${fmtThinkSecs((performance.now() - busy.thinkStart) / 1000)}` : tr("think.now", "Thinking…"))
+      : (m.thinkSecs != null ? `Thought for ${fmtThinkSecs(m.thinkSecs)}` : tr("think.done", "Thoughts"));
     // open while it streams (if wanted), closed once the answer starts - unless the user toggled it themselves
     if (thinkingNow && settings.show && !det.dataset.touched && !det.open) { det._auto = true; det.open = true; }
     if (!thinkingNow && det.open && !det.dataset.touched) { det._auto = true; det.open = false; }
@@ -2325,6 +2337,7 @@ async function consumeChatJob(jobId, el, m, opts = {}) {
         if (d.reasoning_content) {
           if (!firstAt) firstAt = performance.now();
           if (!thinkStart) thinkStart = performance.now();
+          if (busy) { busy.thinking = true; busy.thinkStart = thinkStart; }
           if (lastTool && m.reasoning && lastTool.rat === m.reasoning.length) m.reasoning += "\n\n";
           m.reasoning += d.reasoning_content;
         }
@@ -2384,6 +2397,7 @@ async function consumeChatJob(jobId, el, m, opts = {}) {
     for (const t of m.tools || []) if (t.state === "writing" || t.state === "running") { t.state = "skipped"; t.ms = null; }
     const ran = (m.tools || []).filter((t) => t.state === "done" || t.state === "error").length;
     if (ran) m.meta = `${m.meta ? `${m.meta} · ` : ""}${tr("chat.toolCalls", {one: "{n} tool call", other: "{n} tool calls"}, {n: ran})}`;
+    if (m.thinkSecs != null && m.reasoning) m.meta = `${m.meta ? `${m.meta} · ` : ""}thought ${fmtThinkSecs(m.thinkSecs)}`;
     if (m.limit) m.meta = `${m.meta || ""} · ${tr("chat.toolLimit", "stopped at the limit of {n} tool rounds (mcp.max_rounds)", {n: m.limit})}`;
     if (m.fromThinking) m.meta = `${m.meta ? `${m.meta} · ` : ""}${tr("chat.fromStoppedThinking", "answer from the stopped thinking")}`;
     updateAssistant(el, m, false);
