@@ -34,6 +34,26 @@ html[data-header="hidden"] .header-restore { display: inline-flex; }
 .chat-live-bar[data-state="reading"] .chat-live-bar__dot { background: var(--st-info, #3b82f6); opacity: 1; }
 .chat-live-bar[data-state="generating"] .chat-live-bar__dot { background: var(--st-accent, #10b981); opacity: 1; }
 .chat-live-bar[data-state="queued"] .chat-live-bar__dot { background: var(--st-warn, #f59e0b); opacity: 1; }
+#mic-btn.is-recording { color: var(--st-danger, #ef4444); background: color-mix(in srgb, var(--st-danger, #ef4444) 14%, transparent);
+  animation: mic-pulse 1.2s ease-in-out infinite; }
+#mic-btn.is-transcribing { color: var(--st-info, #3b82f6); }
+@keyframes mic-pulse {
+  0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--st-danger, #ef4444) 40%, transparent); }
+  50% { box-shadow: 0 0 0 5px color-mix(in srgb, var(--st-danger, #ef4444) 0%, transparent); }
+}
+.dictation-bar { display: flex; align-items: center; gap: 10px; padding: 7px 12px; margin: 6px 8px 0;
+  border-radius: 10px; background: color-mix(in srgb, var(--st-danger, #ef4444) 10%, var(--st-surface-2, transparent));
+  border: 1px solid color-mix(in srgb, var(--st-danger, #ef4444) 28%, var(--st-line)); }
+.dictation-bar[hidden] { display: none; }
+.dictation-bar.is-transcribing {
+  background: color-mix(in srgb, var(--st-info, #3b82f6) 10%, var(--st-surface-2, transparent));
+  border-color: color-mix(in srgb, var(--st-info, #3b82f6) 28%, var(--st-line)); }
+.dictation-viz { width: 128px; height: 28px; flex: none; display: block; }
+.dictation-status { font-size: 12px; font-weight: 600; color: var(--st-danger, #ef4444); flex: none; }
+.dictation-bar.is-transcribing .dictation-status { color: var(--st-info, #3b82f6); }
+.dictation-timer { font-family: var(--st-mono, ui-monospace, monospace); font-size: 11.5px; color: var(--st-ink-muted); font-variant-numeric: tabular-nums; flex: none; }
+.dictation-text { flex: 1; min-width: 0; font-size: 12.5px; color: var(--st-ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; opacity: 0.9; }
+.dictation-stop { min-height: 26px; height: 26px; padding: 0 10px; font-size: 12px; flex: none; }
 
 /* Shared structure, focus and status. Values keep changing, only state transitions are announced. */
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; white-space: nowrap; clip-path: inset(50%); }

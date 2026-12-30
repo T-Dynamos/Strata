@@ -30,7 +30,7 @@
   const THUMB_SIDE = 480, THUMB_QUALITY = 0.72, THUMB_MAX_CHARS = 200000, THUMB_WAIT_MS = 5000;
   const validThumb = (t) => typeof t === "string" && t.length <= THUMB_MAX_CHARS && /^data:image\/jpeg;base64,[A-Za-z0-9+/]+=*$/.test(t);
   const cleanMessages = (list) => list.map((m) => ({...m, images: (m.images || []).map((i) => (validThumb(i.thumb) ? {name: i.name, thumb: i.thumb} : {name: i.name})),
-                                                    files: (m.files || []).map((f) => ({name: f.name}))}));
+                                                    files: (m.files || []).map((f) => (f.kind === "pdf" ? {name: f.name, kind: "pdf", ...(f.pageCount ? {pageCount: f.pageCount} : {})} : {name: f.name}))}));
   // Null for a failed or unsupported thumbnail. Decode failures can also flag a corrupt original.
   // Never reject or block a draft indefinitely.
   function makeThumb(dataUrl, deps, waitMs = THUMB_WAIT_MS) {

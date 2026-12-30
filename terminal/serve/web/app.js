@@ -1498,8 +1498,9 @@ function msgEl(m, i) {
         const c = document.createElement("span");
         c.className = "chip";
         c.innerHTML = icon("attach", "st-icon st-icon--sm");
-        c.append(node("span", "chip-name", f.name));
-        c.title = f.name;
+        const label = f.kind === "pdf" && f.pageCount ? `${f.name} · ${f.pageCount}p` : f.name;
+        c.append(node("span", "chip-name", label));
+        c.title = f.kind === "pdf" && f.pageCount ? `${f.name} (${f.pageCount} pages)` : f.name;
         wrap.appendChild(c);
       }
       el.appendChild(wrap);
@@ -1839,7 +1840,8 @@ function apiMessages() {
   for (const m of messages) {
     if (m.imageTask) continue;  // Generation is a separate, prompt-only API. Never replay it as chat context.
     if (m.role === "user") {
-      const imgs = health.images ? (m.images || []).filter((i) => i.url) : [];
+      const pdfPages = (m.files || []).flatMap((f) => (f.kind === "pdf" && Array.isArray(f.pages) ? f.pages : []));
+      const imgs = health.images ? [...(m.images || []), ...pdfPages].filter((i) => i && i.url) : [];
       const text = userText(m);
       out.push({role: "user", content: imgs.length ? [{type: "text", text},
         ...imgs.map((i) => ({type: "image_url", image_url: {url: i.url}}))] : text});
@@ -2213,10 +2215,11 @@ async function send(payload) {
   if (chatsLoading || busy?.image || (!payload && readingFiles())) return;
   if (!payload && imageMode) return generateImage();
   const own = !payload;
-  const p = payload || {text: $("input").value.trim(), images: attachments.filter((a) => a.kind !== "file"),
-                        files: attachments.filter((a) => a.kind === "file")};
+  const p = payload || {text: $("input").value.trim(), images: attachments.filter((a) => a.kind === "image"),
+                        files: attachments.filter((a) => a.kind === "file" || a.kind === "pdf")};
   if (!p.text && !p.images.length && !p.files.length) return;
-  if (p.images.length && !health.images) {
+  const needsVision = p.images.length || p.files.some((f) => f.kind === "pdf");
+  if (needsVision && !health.images) {
     if (!own) returnToComposer(p);
     toast("warn", tr("file.picturesOff", "Pictures are off"), tr("file.picturesOffText", "This model can't read pictures. You can still attach text files."));
     return;
@@ -2490,19 +2493,11 @@ async function convertPdfAttachment(file, entry, target) {
     });
     const payload = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(payload?.error?.message || `HTTP ${res.status}`);
-    const pageEntries = [];
-    for (const p of payload.pages || []) {
-      const thumb = await StrataHistory.makeThumb(p.url, {
-        makeImage: () => new Image(),
-        makeCanvas: () => document.createElement("canvas"),
-      }).catch(() => null);
-      const pe = {kind: "image", name: p.name, size: p.size, url: p.url};
-      if (thumb) pe.thumb = thumb;
-      pageEntries.push(pe);
-    }
-    const idx = target.indexOf(entry);
-    if (idx < 0) return;
-    target.splice(idx, 1, ...pageEntries);
+    const pageEntries = (payload.pages || []).map((p) => ({name: p.name, size: p.size, url: p.url}));
+    if (!target.includes(entry)) return;
+    entry.pages = pageEntries;
+    entry.pageCount = pageEntries.length;
+    delete entry.reading;
     if (payload.truncated) {
       toast("warn", tr("file.pdfTruncated", "PDF partially attached"),
             `${entry.name}: attached first ${pageEntries.length} of ${payload.total_pages} pages.`);
@@ -2646,8 +2641,10 @@ function renderAttachments() {
       if (ready && a.url) lead.replaceChildren(pictureButton(a, true));
       else lead.innerHTML = icon(a.kind === "file" || a.kind === "pdf" ? "attach" : "image");
       caption.title = a.name;
-      caption.replaceChildren(node("span", "chip-name", a.name),
-        node("small", "muted", ready ? fileSize(a.size) : tr("file.reading", "Reading…")));
+      const metaLabel = !ready
+        ? (a.kind === "pdf" ? tr("file.convertingPdf", "Converting PDF…") : tr("file.reading", "Reading…"))
+        : (a.kind === "pdf" && a.pageCount ? `${a.pageCount} ${a.pageCount === 1 ? "page" : "pages"} · ${fileSize(a.size)}` : fileSize(a.size));
+      caption.replaceChildren(node("span", "chip-name", a.name), node("small", "muted", metaLabel));
     }
     if (box.children[i] !== c) box.insertBefore(c, box.children[i] || null);
   }
@@ -2691,14 +2688,32 @@ document.addEventListener("drop", e => {
   addFiles(e.dataTransfer.files);
   $("input").focus({preventScroll:true});
 });
+const PASTE_AS_FILE_CHARS = 1200;
+const PASTE_AS_FILE_LINES = 25;
+let pasteCounter = 0;
 document.addEventListener("paste", e => {
   if (e.defaultPrevented || !canAttach() || (e.target !== $("input") &&
       (e.target.matches?.("input,textarea,select") || e.target.isContentEditable))) return;
   const files = Array.from(e.clipboardData?.files || []);
-  if (!files.length) return;
+  const text = e.clipboardData?.getData("text/plain") || "";
+  if (!files.length) {
+    const isLarge = text.length >= PASTE_AS_FILE_CHARS || text.split("\n").length >= PASTE_AS_FILE_LINES;
+    if (e.target === $("input") && isLarge && !imageMode) {
+      const size = new Blob([text]).size;
+      if (size <= MAX_TEXT_FILE) {
+        e.preventDefault();
+        pasteCounter += 1;
+        const name = `pasted-${pasteCounter}.txt`;
+        attachments.push({kind: "file", name, size, text});
+        renderAttachments();
+        $("attachments").scrollTop = $("attachments").scrollHeight;
+        toast("info", tr("file.pastedAsFile", "Attached as text file"), `${name} (${fileSize(size)})`);
+      }
+    }
+    return;
+  }
   e.preventDefault();
   addFiles(files);
-  const text = e.clipboardData.getData("text/plain");
   if (text && e.target === $("input")) {
     const box = $("input");
     box.setRangeText(text, box.selectionStart, box.selectionEnd, "end");
@@ -3163,6 +3178,235 @@ async function generateImage() {
     scrollDown();
   }
 }
+// Live voice dictation (MediaRecorder + Web Audio visualizer -> local faster-whisper /transcribe, with browser SpeechRecognition fallback).
+let micState = null;
+function formatMicTime(ms) {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+}
+function setMicUi(mode, title, liveText) {
+  const btn = $("mic-btn");
+  const bar = $("dictation-bar");
+  const st = $("dictation-status");
+  const txt = $("dictation-text");
+  if (btn) {
+    btn.classList.toggle("is-recording", mode === "recording");
+    btn.classList.toggle("is-transcribing", mode === "transcribing");
+    btn.setAttribute("aria-pressed", mode === "recording" ? "true" : "false");
+    btn.title = title || (mode === "recording" ? "Stop dictation (Alt+M)" : mode === "transcribing" ? "Transcribing…" : "Voice dictation (Alt+M)");
+  }
+  if (bar) {
+    bar.hidden = mode === "idle";
+    bar.classList.toggle("is-transcribing", mode === "transcribing");
+  }
+  if (st) st.textContent = mode === "transcribing" ? "Transcribing…" : "Listening…";
+  if (txt && liveText !== undefined) txt.textContent = liveText;
+}
+function startVisualizer(state, stream) {
+  const canvas = $("dictation-viz");
+  if (!canvas || !stream) return;
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const src = ctx.createMediaStreamSource(stream);
+    const analyser = ctx.createAnalyser();
+    analyser.fftSize = 64;
+    analyser.smoothingTimeConstant = 0.72;
+    src.connect(analyser);
+    const data = new Uint8Array(analyser.frequencyBinCount);
+    const g = canvas.getContext("2d");
+    const bars = 24;
+    state.audioCtx = ctx;
+    state.vizActive = true;
+    const draw = () => {
+      if (!state.vizActive) return;
+      state.vizRaf = requestAnimationFrame(draw);
+      analyser.getByteFrequencyData(data);
+      const w = canvas.width, h = canvas.height;
+      g.clearRect(0, 0, w, h);
+      const gap = 2, bw = (w - gap * (bars - 1)) / bars;
+      const accent = getComputedStyle(document.documentElement).getPropertyValue("--st-danger").trim() || "#ef4444";
+      g.fillStyle = accent;
+      for (let i = 0; i < bars; i++) {
+        const v = data[i % data.length] / 255;
+        const bh = Math.max(3, Math.round(v * (h - 4) + 2));
+        const x = i * (bw + gap);
+        const y = (h - bh) / 2;
+        g.beginPath();
+        if (g.roundRect) g.roundRect(x, y, bw, bh, 2);
+        else g.rect(x, y, bw, bh);
+        g.fill();
+      }
+      const tm = $("dictation-timer");
+      if (tm && state.startedAt) tm.textContent = formatMicTime(Date.now() - state.startedAt);
+    };
+    draw();
+  } catch {}
+}
+function stopVisualizer(state) {
+  state.vizActive = false;
+  if (state.vizRaf) { cancelAnimationFrame(state.vizRaf); state.vizRaf = 0; }
+  if (state.audioCtx) { try { state.audioCtx.close(); } catch {} state.audioCtx = null; }
+}
+function applyDictationText(state, text) {
+  const box = $("input");
+  if (!box) return;
+  const inserted = text ? (state.prefix && !/\s$/.test(state.prefix) ? " " : "") + text : "";
+  const before = state.prefix + inserted;
+  box.value = before + state.suffix;
+  box.selectionStart = box.selectionEnd = before.length;
+  const liveEl = $("dictation-text");
+  if (liveEl) liveEl.textContent = text;
+  autosize();
+}
+function startBrowserSpeechFallback(state) {
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SR) {
+    toast("warn", "Dictation unavailable", "Microphone transcription failed and browser SpeechRecognition is unavailable.");
+    micState = null;
+    setMicUi("idle", undefined, "");
+    return false;
+  }
+  const rec = new SR();
+  rec.continuous = true;
+  rec.interimResults = true;
+  let finalText = "";
+  rec.onresult = (e) => {
+    let interim = "";
+    for (let i = e.resultIndex; i < e.results.length; i++) {
+      if (e.results[i].isFinal) finalText += e.results[i][0].transcript + " ";
+      else interim += e.results[i][0].transcript;
+    }
+    applyDictationText(state, (finalText + interim).trim());
+  };
+  rec.onerror = () => { stopVisualizer(state); micState = null; setMicUi("idle", undefined, ""); };
+  rec.onend = () => { stopVisualizer(state); micState = null; setMicUi("idle", undefined, ""); };
+  state.sr = rec;
+  rec.start();
+  setMicUi("recording", "Listening (browser speech)… click to stop", "Listening…");
+  return true;
+}
+async function sendDictationChunk(state, isFinal = false) {
+  if (!state.chunks.length) {
+    if (isFinal) setMicUi("idle", undefined, "");
+    return;
+  }
+  if (state.inFlight && !isFinal) return;
+  const blob = new Blob(state.chunks, {type: state.mime || "audio/webm"});
+  if (blob.size < 800) {
+    if (isFinal) setMicUi("idle", undefined, "");
+    return;
+  }
+  state.inFlight = true;
+  if (isFinal) setMicUi("transcribing", "Finalizing transcription…");
+  try {
+    const data = await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onerror = reader.onabort = reject;
+      reader.onload = () => resolve(reader.result);
+      reader.readAsDataURL(blob);
+    });
+    const res = await fetch("transcribe", {
+      method: "POST",
+      headers: headers(true),
+      body: JSON.stringify({data, mime: blob.type}),
+    });
+    const json = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(json?.error?.message || `HTTP ${res.status}`);
+    if (typeof json.text === "string" && json.text.trim()) {
+      applyDictationText(state, json.text.trim());
+    }
+  } catch (err) {
+    if (!state.fallbackTried && !isFinal) {
+      state.fallbackTried = true;
+      toast("warn", "Local Whisper unavailable", String(err?.message || err));
+    } else if (isFinal) {
+      toast("warn", "Transcription failed", String(err?.message || err));
+    }
+  } finally {
+    state.inFlight = false;
+    if (isFinal) setMicUi("idle", undefined, "");
+  }
+}
+async function toggleDictation() {
+  if (micState) {
+    const st = micState;
+    if (st.timer) { clearInterval(st.timer); st.timer = null; }
+    stopVisualizer(st);
+    if (st.sr) { try { st.sr.stop(); } catch {} micState = null; setMicUi("idle", undefined, ""); return; }
+    if (st.recorder && st.recorder.state !== "inactive") {
+      st.recorder.stop();
+    } else {
+      micState = null;
+      setMicUi("idle", undefined, "");
+    }
+    return;
+  }
+  const box = $("input");
+  const start = box.selectionStart ?? box.value.length;
+  const end = box.selectionEnd ?? box.value.length;
+  const state = {
+    prefix: box.value.slice(0, start),
+    suffix: box.value.slice(end),
+    chunks: [],
+    mime: "",
+    inFlight: false,
+    timer: null,
+    recorder: null,
+    stream: null,
+    sr: null,
+    audioCtx: null,
+    vizActive: false,
+    vizRaf: 0,
+    startedAt: Date.now(),
+    fallbackTried: false,
+  };
+  if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
+    micState = state;
+    startBrowserSpeechFallback(state);
+    return;
+  }
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({audio: true});
+    const mime = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
+      ? "audio/webm;codecs=opus"
+      : (MediaRecorder.isTypeSupported("audio/webm") ? "audio/webm" : "");
+    const recorder = mime ? new MediaRecorder(stream, {mimeType: mime}) : new MediaRecorder(stream);
+    state.stream = stream;
+    state.mime = recorder.mimeType || mime;
+    state.recorder = recorder;
+    state.startedAt = Date.now();
+    micState = state;
+    recorder.ondataavailable = (e) => {
+      if (e.data && e.data.size > 0) state.chunks.push(e.data);
+    };
+    recorder.onstop = async () => {
+      if (state.timer) { clearInterval(state.timer); state.timer = null; }
+      stopVisualizer(state);
+      for (const t of stream.getTracks()) t.stop();
+      micState = null;
+      await sendDictationChunk(state, true);
+    };
+    recorder.start(350);
+    setMicUi("recording", "Listening… click or press Alt+M to stop", "");
+    startVisualizer(state, stream);
+    state.timer = setInterval(() => { sendDictationChunk(state, false); }, 1000);
+  } catch (err) {
+    toast("warn", "Microphone blocked", String(err?.message || "Allow microphone access to use dictation."));
+    micState = null;
+    setMicUi("idle", undefined, "");
+  }
+}
+if ($("mic-btn")) $("mic-btn").onclick = () => toggleDictation();
+if ($("dictation-stop")) $("dictation-stop").onclick = () => { if (micState) toggleDictation(); };
+document.addEventListener("keydown", (e) => {
+  if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.key.toLowerCase() === "m") {
+    e.preventDefault();
+    toggleDictation();
+  }
+});
+
 // Toggle top bar visibility (persisted in localStorage, also Alt+H).
 function setHeaderHidden(hidden) {
   if (hidden) document.documentElement.dataset.header = "hidden";

@@ -107,6 +107,13 @@
         <div id="composer-notices"></div>
         <form class="st-composer" id="composer">
           <div class="attachments" id="attachments" aria-live="polite" hidden></div>
+          <div class="dictation-bar" id="dictation-bar" hidden>
+            <canvas class="dictation-viz" id="dictation-viz" width="128" height="28" aria-hidden="true"></canvas>
+            <span class="dictation-status" id="dictation-status">Listening…</span>
+            <span class="dictation-timer" id="dictation-timer">0:00</span>
+            <span class="dictation-text" id="dictation-text"></span>
+            <button type="button" class="st-btn st-btn--secondary dictation-stop" id="dictation-stop">Stop</button>
+          </div>
           <textarea id="input" rows="1" placeholder="Ask anything&hellip;" aria-label="Message" data-i18n-placeholder="composer.placeholder" data-i18n-label="composer.message"></textarea>
           <div id="image-unavailable" class="muted small" role="status" hidden data-i18n="image.unavailable">Image creation is unavailable. Switch back to a message or wait for a compatible model.</div>
           <div id="image-options" hidden>
@@ -127,6 +134,10 @@
             <button type="button" class="st-btn st-btn--icon" id="attach-btn" title="Attach a text file (or drop it here)" aria-label="Attach a file" data-i18n-label="composer.attachLabel">
               <svg class="st-icon"><use href="web/sprite.svg#i-attach"/></svg></button>
             <input type="file" id="file" multiple hidden>
+            <button type="button" class="st-btn st-btn--icon" id="mic-btn" title="Voice dictation (Alt+M)" aria-label="Voice dictation" aria-pressed="false">
+              <svg class="st-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><line x1="12" y1="17" x2="12" y2="21"/><line x1="8" y1="21" x2="16" y2="21"/>
+              </svg></button>
             <button type="button" class="st-btn" id="image-mode" aria-pressed="false" aria-controls="image-options" hidden>
               <svg class="st-icon" aria-hidden="true"><use href="web/sprite.svg#i-image"/></svg>
               <span data-i18n="image.create">Create image</span>

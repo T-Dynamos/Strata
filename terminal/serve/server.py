@@ -9194,6 +9194,64 @@ CHUNKED_BODY_MAX = 256 << 20                # #893: the most a Transfer-Encoding
 
 _CHAT_JOBS_LOCK = threading.Lock()
 _CHAT_JOBS: dict[str, dict] = {}
+_ASR_LOCK = threading.Lock()
+_ASR_PROC: subprocess.Popen | None = None
+
+
+def _get_asr_python() -> str:
+    custom = os.environ.get("STRATA_ASR_PYTHON", "").strip()
+    if custom and Path(custom).is_file():
+        return custom
+    venv_py = Path.home() / "LocalAIWorkflow" / "mcp-workspace" / ".venv" / "bin" / "python"
+    if venv_py.is_file():
+        return str(venv_py)
+    return sys.executable
+
+
+def _get_asr_worker() -> str:
+    custom = os.environ.get("STRATA_ASR_WORKER", "").strip()
+    if custom and Path(custom).is_file():
+        return custom
+    default_worker = Path.home() / "LocalAIWorkflow" / "mcp-workspace" / "asr_worker.py"
+    return str(default_worker)
+
+
+def _asr_transcribe(wav_path: str, model: str | None = None, language: str | None = None) -> dict:
+    global _ASR_PROC
+    worker_script = _get_asr_worker()
+    if not Path(worker_script).is_file():
+        return {"error": f"ASR worker not found: {worker_script}"}
+    with _ASR_LOCK:
+        if _ASR_PROC is None or _ASR_PROC.poll() is not None:
+            _ASR_PROC = subprocess.Popen(
+                [_get_asr_python(), worker_script],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                bufsize=1,
+            )
+        req = {"audio_path": wav_path}
+        if model:
+            req["model"] = model
+        if language:
+            req["language"] = language
+        try:
+            assert _ASR_PROC.stdin is not None and _ASR_PROC.stdout is not None
+            _ASR_PROC.stdin.write(json.dumps(req) + "\n")
+            _ASR_PROC.stdin.flush()
+            line = _ASR_PROC.stdout.readline()
+            if not line:
+                raise RuntimeError("ASR worker exited unexpectedly")
+            return json.loads(line)
+        except Exception as exc:
+            try:
+                if _ASR_PROC is not None:
+                    _ASR_PROC.terminate()
+            except Exception:
+                pass
+            _ASR_PROC = None
+            return {"error": str(exc)}
 
 
 def body_limit() -> int:
@@ -9997,6 +10055,9 @@ def make_handler(svc: Service):
             if path == "/pdf-pages":
                 self._pdf_pages()
                 return
+            if path == "/transcribe":
+                self._transcribe()
+                return
             if path == "/chat-jobs":
                 self._chat_job_start()
                 return
@@ -10534,6 +10595,64 @@ def make_handler(svc: Service):
                 except Exception:
                     pass
             self._json(200, {"id": job_id, "status": "stopping"})
+
+        def _transcribe(self):
+            """Transcribe uploaded audio (base64/data URL) locally using faster-whisper on CPU."""
+            if not self._own_page("audio can be transcribed"):
+                return
+            ffmpeg = shutil.which("ffmpeg")
+            if not ffmpeg:
+                self._json(500, {"error": {"type": "server_error", "message": "ffmpeg is not installed on the server"}})
+                return
+            try:
+                req = json.loads(self._body() or b"{}")
+                if not isinstance(req, dict):
+                    raise ValueError("send a JSON object")
+            except Exception as e:
+                self._json(400, {"error": {"type": "invalid_request_error", "message": f"invalid JSON: {e}"}})
+                return
+
+            raw_data = req.get("data")
+            if not isinstance(raw_data, str) or not raw_data.strip():
+                self._json(400, {"error": {"type": "invalid_request_error", "message": "missing audio data"}})
+                return
+            b64 = raw_data.split(",", 1)[1] if raw_data.startswith("data:") and "," in raw_data else raw_data
+            try:
+                audio_bytes = base64.b64decode(b64, validate=False)
+            except Exception as e:
+                self._json(400, {"error": {"type": "invalid_request_error", "message": f"invalid base64 audio: {e}"}})
+                return
+            if len(audio_bytes) > 25 * 1024 * 1024:
+                self._json(413, {"error": {"type": "invalid_request_error", "message": "audio exceeds 25 MB limit"}})
+                return
+            if len(audio_bytes) < 512:
+                self._json(200, {"text": "", "language": None, "duration": 0.0})
+                return
+
+            mime = str(req.get("mime") or "").lower()
+            ext = ".ogg" if "ogg" in mime else (".mp4" if "mp4" in mime or "m4a" in mime else (".wav" if "wav" in mime else ".webm"))
+            model = str(req.get("model") or os.environ.get("STRATA_ASR_MODEL", "base")).strip()
+            language = str(req.get("language") or os.environ.get("STRATA_ASR_LANG", "")).strip() or None
+
+            with tempfile.TemporaryDirectory(prefix="strata_asr_") as tmp:
+                in_path = Path(tmp) / f"input{ext}"
+                wav_path = Path(tmp) / "audio.wav"
+                in_path.write_bytes(audio_bytes)
+                conv = subprocess.run(
+                    [ffmpeg, "-y", "-i", str(in_path), "-ar", "16000", "-ac", "1", "-f", "wav", str(wav_path)],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                if conv.returncode != 0 or not wav_path.is_file():
+                    self._json(200, {"text": "", "language": None, "duration": 0.0})
+                    return
+                res = _asr_transcribe(str(wav_path), model=model, language=language)
+
+            if res.get("error"):
+                self._json(503, {"error": {"type": "server_error", "message": res["error"]}})
+                return
+            self._json(200, res)
 
         def _pdf_pages(self):
             """Render an uploaded PDF (base64/data URL) into JPEG page images via pdftoppm."""
