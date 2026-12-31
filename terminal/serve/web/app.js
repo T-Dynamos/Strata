@@ -1817,6 +1817,40 @@ function patchAnswerChildren(bubble, content) {
       patchAnswerChildren(current, next);
       continue;
     }
+    if (current.classList?.contains("think--inline") && next.classList?.contains("think--inline") &&
+        current.dataset.rkey && current.dataset.rkey === next.dataset.rkey) {
+      const curTitle = current.querySelector(".think-title"), nextTitle = next.querySelector(".think-title");
+      if (curTitle && nextTitle && curTitle.textContent !== nextTitle.textContent) curTitle.textContent = nextTitle.textContent;
+      const curBody = current.querySelector(".thinking"), nextBody = next.querySelector(".thinking");
+      if (curBody && nextBody && curBody.textContent !== nextBody.textContent) {
+        const follow = current.open && (curBody.scrollHeight - curBody.scrollTop - curBody.clientHeight < 48);
+        if (curBody.firstChild?.nodeType === 3 && curBody.childNodes.length === 1 && nextBody.textContent.startsWith(curBody.textContent)) {
+          curBody.firstChild.appendData(nextBody.textContent.slice(curBody.textContent.length));
+        } else {
+          curBody.textContent = nextBody.textContent;
+        }
+        if (follow) curBody.scrollTop = curBody.scrollHeight;
+      }
+      continue;
+    }
+    if (current.classList?.contains("tool-call") && next.classList?.contains("tool-call") &&
+        current.dataset.tool != null && current.dataset.tool === next.dataset.tool) {
+      if (current.dataset.state !== next.dataset.state) current.dataset.state = next.dataset.state;
+      const curSum = current.querySelector("summary"), nextSum = next.querySelector("summary");
+      if (curSum && nextSum && !curSum.isEqualNode(nextSum)) curSum.replaceWith(nextSum);
+      const curBody = current.querySelector(".st-collapse__body"), nextBody = next.querySelector(".st-collapse__body");
+      if (current.open && curBody && nextBody && !curBody.isEqualNode(nextBody)) {
+        const curPre = curBody.querySelector("pre.tool-call__pre"), nextPre = nextBody.querySelector("pre.tool-call__pre");
+        if (curPre && nextPre && curBody.querySelectorAll("pre").length === 1 && nextBody.querySelectorAll("pre").length === 1) {
+          const follow = curPre.scrollHeight - curPre.scrollTop - curPre.clientHeight < 48;
+          if (curPre.textContent !== nextPre.textContent) curPre.textContent = nextPre.textContent;
+          if (follow) curPre.scrollTop = curPre.scrollHeight;
+        } else {
+          curBody.replaceWith(nextBody);
+        }
+      }
+      continue;
+    }
     if (current.classList?.contains("st-code") && next.classList?.contains("st-code")) {
       const copy = current.querySelector("[data-code-copy]");
       if (current.querySelector("iframe")?.dataset.lang === next.querySelector("iframe")?.dataset.lang &&
