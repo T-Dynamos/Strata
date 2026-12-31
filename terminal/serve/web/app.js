@@ -2222,6 +2222,9 @@ function syncSend() {
   syncFileAction();
 }
 const ACTIVE_JOB_KEY = "strata.activeJob";
+let pageUnloading = false;
+window.addEventListener("beforeunload", () => { pageUnloading = true; });
+window.addEventListener("pagehide", () => { pageUnloading = true; });
 function saveActiveJob(jobId, msg) {
   try {
     const cid = (typeof chat !== "undefined" && chat && chat.id) || null;
@@ -2362,6 +2365,9 @@ async function consumeChatJob(jobId, el, m, opts = {}) {
     jobFinishedCleanly = true;
     reader.cancel().catch(() => {});
   } catch (e) {
+    if (pageUnloading) {
+      return false;
+    }
     if (controller.signal.aborted) {
       m.stopped = true;
     } else {
@@ -2373,8 +2379,12 @@ async function consumeChatJob(jobId, el, m, opts = {}) {
   } finally {
     window.removeEventListener("pagehide", checkpoint);
     document.removeEventListener("visibilitychange", onHidden);
-    clearActiveJob(jobId);
+    if (!pageUnloading) clearActiveJob(jobId);
     if (frame) cancelAnimationFrame(frame);
+  }
+  if (pageUnloading) {
+    busy?.release?.();
+    return false;
   }
   const turn = busy;
   try {
