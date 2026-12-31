@@ -248,7 +248,7 @@ function newestChat() {
 }
 const unreadable = () => tr("store.unreadable", "Some saved messages couldn’t be read. The original data is still in this browser.");
 const validItems = (items) => items == null || (Array.isArray(items) && items.every(i => i && typeof i === "object"));
-const readableTurns = (items) => Array.isArray(items) && items.every(m => m && (m.role === "user" || m.role === "assistant") &&
+const readableTurns = (items) => Array.isArray(items) && items.every(m => m && (m.role === "user" || m.role === "assistant" || m.role === "compact") &&
   (m.text == null || typeof m.text === "string") && (m.reasoning == null || typeof m.reasoning === "string") &&
   validItems(m.files) && validItems(m.images) && validItems(m.tools));
 window.addEventListener("storage", (e) => {
